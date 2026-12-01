@@ -86,6 +86,7 @@ PARTS_SCHEMA = pa.schema([
     ("part_txt", pa.string()),   # PRR.PART_TXT
     ("part_serial", pa.string()),  # PRR.PART_ID
     ("chip_key", pa.string()),   # FT package identity from eFuse (C0, else C1); '' = none
+    ("die_key", pa.string()),    # resolved die identity, written by _recompute_flags
     ("lot_id", pa.string()),
     ("wafer_id", pa.string()),
     ("head_num", pa.int64()),
@@ -127,6 +128,7 @@ TEST_DATA_SCHEMA = pa.schema([
     ("part_txt", pa.string()),   # PRR.PART_TXT
     ("part_serial", pa.string()),  # PRR.PART_ID
     ("chip_key", pa.string()),   # FT package identity from eFuse — see PARTS_SCHEMA
+    ("die_key", pa.string()),    # = parts.die_key of this part (written by _recompute_flags)
     ("x_coord", pa.int64()),
     ("y_coord", pa.int64()),
     # Test identification
@@ -178,6 +180,53 @@ def extract_test_rev_from_filename(filename: str) -> str:
     if match:
         return match.group(1)
     return ""
+
+
+class LockBusyError(RuntimeError):
+    """Another process holds a lock that is not waited for."""
+
+
+@contextmanager
+def _file_lock(path: Path, on_wait=None, wait: bool = True):
+    """OS lock on `path`, across processes.
+
+    Released when the process dies, so a killed run never leaves it stuck.
+    A busy lock is waited for (`on_wait()` is called once), or raises
+    LockBusyError when `wait` is False.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+b")
+    try:
+        waited = False
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if not wait:
+                    raise LockBusyError(f"{path} is locked by another process") from e
+                if not waited and on_wait is not None:
+                    on_wait()
+                waited = True
+                time.sleep(1.0)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
 
 
 class ParquetStorage:
@@ -339,12 +388,16 @@ class ParquetStorage:
         among the die's occurrences (0 = newest), written to its parts row
         AND all of its test_data rows: the final view holds only the winning
         occurrence's measurements (tests it did not run are absent, never
-        filled in from an older run). The die identity is
-        mounts.die_key_expr().
+        filled in from an older run).
+
+        The die identity is mounts.die_key_expr() (CP x/y, FT eFuse chip_key),
+        except that an FT part without an eFuse is linked by barcode to the
+        eFuse of the same package in another run of the group (see below).
+        The resolved identity is written as die_key on both tables.
 
         The flags are a pure function of the files, so this is idempotent:
         rerunning it after an interruption converges (see recover_pending).
-        Only files whose flags change are rewritten.
+        Only files whose flags or die_key change are rewritten.
         """
         from .mounts import die_key_expr
 
@@ -368,6 +421,13 @@ class ParquetStorage:
             # exactly the winning occurrence's rows, never a mix of runs.
             src = ("read_parquet(?, filename=true, file_row_number=true, "
                    "hive_partitioning=false, union_by_name=true)")
+            # Older files may lack part_seq / chip_key / die_key: typed NULL arm.
+            null_arm = ("SELECT CAST(NULL AS BIGINT) AS part_seq, "
+                        "CAST(NULL AS VARCHAR) AS chip_key, "
+                        "CAST(NULL AS VARCHAR) AS part_txt, "
+                        "CAST(NULL AS VARCHAR) AS part_serial, "
+                        "CAST(NULL AS VARCHAR) AS die_key, "
+                        "CAST(NULL AS BIGINT) AS retest_flag WHERE FALSE")
             tables = []
             for table, schema in (("parts", PARTS_SCHEMA), ("test_data", TEST_DATA_SCHEMA)):
                 group = self._group_dir(table, product, test_category, sub_process,
@@ -376,24 +436,103 @@ class ParquetStorage:
                          if (d / "data.parquet").exists()]
                 if not files:
                     continue
-                # Older files may lack part_seq / chip_key: typed NULL arm.
                 con.execute(f"""
-                    CREATE OR REPLACE TEMP TABLE src_{table} AS
-                    WITH s AS (
-                        SELECT * FROM {src}
-                        UNION ALL BY NAME
-                        SELECT CAST(NULL AS BIGINT) AS part_seq,
-                               CAST(NULL AS VARCHAR) AS chip_key,
-                               CAST(NULL AS BIGINT) AS retest_flag WHERE FALSE
-                    )
+                    CREATE OR REPLACE TEMP TABLE raw_{table} AS
+                    WITH s AS (SELECT * FROM {src} UNION ALL BY NAME {null_arm})
                     SELECT filename, file_row_number, retest_flag AS old_flag,
-                           {die_key_expr()} AS die, retest_num AS k,
-                           COALESCE(part_seq, 0) AS seq
+                           die_key AS old_die, retest_num AS k,
+                           COALESCE(part_seq, 0) AS seq,
+                           x_coord = -32768 AND y_coord = -32768 AS ft,
+                           NULLIF(chip_key, '') AS ef,
+                           NULLIF(TRIM(part_txt), '') AS bc,
+                           NULLIF(TRIM(part_serial), '') AS sn,
+                           {die_key_expr()} AS base
                     FROM s
                 """, [[f.as_posix() for f in files]])
                 tables.append((table, schema))
             if not tables:
                 return
+
+            # FT packages that failed before the eFuse read have no chip_key.
+            # They are linked to their eFuse through a barcode the same
+            # package carries in another run of this group: PART_TXT first,
+            # then PART_ID (serial). A field is trusted for the group only if
+            #   - no value maps to two different eFuses, and no eFuse to two
+            #     different values (a per-file counter or a re-used label
+            #     fails this), and
+            #   - some eFuse is seen in two runs with the field set (positive
+            #     evidence that the value follows the package).
+            # A trusted barcode with no eFuse anywhere is the key itself
+            # (BC| / SN|); with neither, the per-run NOEF key (no overlay).
+            if tables[0][0] == "parts":
+                con.execute("""
+                    CREATE TEMP TABLE fv AS
+                    SELECT 'bc' AS f, bc AS v, ef, k FROM raw_parts
+                    WHERE ft AND bc IS NOT NULL AND ef IS NOT NULL
+                    UNION ALL
+                    SELECT 'sn', sn, ef, k FROM raw_parts
+                    WHERE ft AND sn IS NOT NULL AND ef IS NOT NULL
+                """)
+                con.execute("""
+                    CREATE TEMP TABLE fld AS
+                    SELECT t.f,
+                           EXISTS (SELECT 1 FROM fv WHERE fv.f = t.f GROUP BY v
+                                   HAVING COUNT(DISTINCT ef) > 1)
+                        OR EXISTS (SELECT 1 FROM fv WHERE fv.f = t.f GROUP BY ef
+                                   HAVING COUNT(DISTINCT v) > 1) AS conflict,
+                           EXISTS (SELECT 1 FROM fv WHERE fv.f = t.f GROUP BY ef
+                                   HAVING COUNT(DISTINCT k) > 1) AS evidence
+                    FROM (VALUES ('bc'), ('sn')) t(f)
+                """)
+                con.execute("ALTER TABLE fld ADD COLUMN ok BOOLEAN")
+                con.execute("UPDATE fld SET ok = evidence AND NOT conflict")
+                con.execute("""
+                    CREATE TEMP TABLE resolved AS
+                    WITH ok AS (SELECT MAX(ok) FILTER (WHERE f = 'bc') AS bc_ok,
+                                       MAX(ok) FILTER (WHERE f = 'sn') AS sn_ok FROM fld),
+                    bcm AS (SELECT bc, ANY_VALUE(ef) AS ef FROM raw_parts
+                            WHERE ft AND ef IS NOT NULL AND bc IS NOT NULL GROUP BY bc),
+                    snm AS (SELECT sn, ANY_VALUE(ef) AS ef FROM raw_parts
+                            WHERE ft AND ef IS NOT NULL AND sn IS NOT NULL GROUP BY sn)
+                    SELECT p.filename, p.file_row_number, p.k, p.seq,
+                           CASE WHEN NOT p.ft OR p.ef IS NOT NULL THEN p.base
+                                WHEN ok.bc_ok AND bcm.ef IS NOT NULL THEN 'FT|' || bcm.ef
+                                WHEN ok.sn_ok AND snm.ef IS NOT NULL THEN 'FT|' || snm.ef
+                                WHEN ok.bc_ok AND p.bc IS NOT NULL THEN 'FT|BC|' || p.bc
+                                WHEN ok.sn_ok AND p.sn IS NOT NULL THEN 'FT|SN|' || p.sn
+                                ELSE p.base END AS die
+                    FROM raw_parts p CROSS JOIN ok
+                    LEFT JOIN bcm ON bcm.bc = p.bc
+                    LEFT JOIN snm ON snm.sn = p.sn
+                """)
+                # A conflicting PART_TXT is worth a look (barcode misread or
+                # label reuse); PART_ID is often a per-file counter, so its
+                # conflict is expected and only logged at INFO.
+                for f, conflict in con.execute("SELECT f, conflict FROM fld").fetchall():
+                    if conflict:
+                        logger.log(
+                            logging.WARNING if f == "bc" else logging.INFO,
+                            "%s/%s/%s/%s: %s maps to more than one eFuse; not used to "
+                            "link packages without an eFuse", test_category, sub_process,
+                            lot_id, wafer_id or "-", {"bc": "PART_TXT", "sn": "PART_ID"}[f])
+            else:
+                con.execute("CREATE TEMP TABLE resolved (filename VARCHAR, "
+                            "file_row_number BIGINT, k BIGINT, seq BIGINT, die VARCHAR)")
+
+            # parts rows take their resolved die; test_data rows the die of
+            # their part (same run and part_seq, when that is unambiguous).
+            for table, _ in tables:
+                join = ("LEFT JOIN resolved d USING (filename, file_row_number)"
+                        if table == "parts" else
+                        "LEFT JOIN (SELECT k, seq, CASE WHEN COUNT(DISTINCT die) = 1 "
+                        "THEN ANY_VALUE(die) END AS die FROM resolved GROUP BY k, seq) d "
+                        "USING (k, seq)")
+                con.execute(f"""
+                    CREATE OR REPLACE TEMP TABLE src_{table} AS
+                    SELECT r.filename, r.file_row_number, r.old_flag, r.old_die,
+                           COALESCE(d.die, r.base) AS die, r.k, r.seq
+                    FROM raw_{table} r {join}
+                """)
             con.execute(f"""
                 CREATE TEMP TABLE rk AS
                 SELECT die, k, seq,
@@ -406,22 +545,27 @@ class ParquetStorage:
             for table, schema in tables:
                 con.execute(f"""
                     CREATE OR REPLACE TEMP TABLE fl AS
-                    SELECT s.filename, s.file_row_number, s.old_flag, rk.flag
+                    SELECT s.filename, s.file_row_number, s.old_flag, s.old_die,
+                           rk.flag, s.die
                     FROM src_{table} s JOIN rk USING (die, k, seq)
                 """)
                 changed = [r[0] for r in con.execute(
                     "SELECT DISTINCT filename FROM fl "
-                    "WHERE flag IS DISTINCT FROM old_flag ORDER BY 1").fetchall()]
+                    "WHERE flag IS DISTINCT FROM old_flag OR die IS DISTINCT FROM old_die "
+                    "ORDER BY 1").fetchall()]
                 for fname in changed:
                     # con.sql(...).to_arrow_table(): DuckDB 2.0 removed the
                     # connection-level .arrow(); the relation API works on 1.4+.
+                    names = pq.ParquetFile(fname).schema_arrow.names
+                    drop = ", ".join(["file_row_number"] + [
+                        c for c in ("retest_flag", "die_key") if c in names])
                     con.execute("SET VARIABLE f = ?", [fname])
                     updated = con.sql(f"""
-                        SELECT src.* EXCLUDE (file_row_number, retest_flag),
-                               fl.flag AS retest_flag
+                        SELECT src.* EXCLUDE ({drop}),
+                               fl.flag AS retest_flag, fl.die AS die_key
                         FROM read_parquet(getvariable('f'), file_row_number=true,
                                           hive_partitioning=false) src
-                        JOIN (SELECT file_row_number, flag FROM fl
+                        JOIN (SELECT file_row_number, flag, die FROM fl
                               WHERE filename = getvariable('f')) fl
                           USING (file_row_number)
                         ORDER BY file_row_number
@@ -434,52 +578,57 @@ class ParquetStorage:
         finally:
             con.close()
 
+    def iter_groups(self, product: str | None = None,
+                    test_category: str | None = None) -> list[tuple]:
+        """(product, test_category, sub_process, lot_id, wafer_id) of every
+        lot/wafer group present in parts or test_data, as directory values
+        (already sanitized; _group_dir maps them back to the same paths)."""
+        def kv(d: Path, key: str) -> str | None:
+            return d.name.split("=", 1)[1] if d.name.startswith(key + "=") else None
+
+        out: set[tuple] = set()
+        for table in ("parts", "test_data"):
+            for pd in (self.data_dir / table).glob("product=*"):
+                prod = kv(pd, "product")
+                if product and prod != self._sanitize(product):
+                    continue
+                for cd in pd.glob("test_category=*"):
+                    cat = kv(cd, "test_category")
+                    if test_category and cat != self._sanitize(test_category):
+                        continue
+                    subs = [(kv(sd, "sub_process"), sd) for sd in cd.glob("sub_process=*")]
+                    subs.append(("", cd))  # sub_process dir omitted when empty
+                    for sub, sd in subs:
+                        for ld in sd.glob("lot_id=*"):
+                            for wd in ld.glob("wafer_id=*"):
+                                out.add((prod, cat, sub, kv(ld, "lot_id"),
+                                         kv(wd, "wafer_id")))
+        return sorted(out)
+
     def pending_count(self) -> int:
         """Lot groups whose flags an interrupted ingest left stale."""
         pend = self.data_dir / "_pending"
         return sum(1 for _ in pend.glob("*.json")) if pend.exists() else 0
 
-    @contextmanager
     def ingest_lock(self, on_wait=None):
         """Exclusive ingest lock on data_dir, across processes.
 
         Flag recomputation, retest numbering and pending recovery
         read-then-write a lot's files, so only one ingest batch may run on a
-        store at a time. An OS lock (released when the process dies, so a
-        killed run never leaves it stuck); a second batch waits.
-        `on_wait()` is called once if the lock is busy.
+        store at a time; a second batch waits. `on_wait()` is called once if
+        the lock is busy.
         """
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        fh = open(self.data_dir / ".ingest.lock", "a+b")
-        try:
-            waited = False
-            while True:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if not waited and on_wait is not None:
-                        on_wait()
-                    waited = True
-                    time.sleep(1.0)
-            try:
-                yield
-            finally:
-                if os.name == "nt":
-                    import msvcrt
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            fh.close()
+        return _file_lock(self.data_dir / ".ingest.lock", on_wait=on_wait)
+
+    def fetch_lock(self):
+        """Exclusive `stdf fetch` lock on data_dir; raises LockBusyError.
+
+        A fetch records its files batch by batch, so a second one would see
+        the later batches as new, download over files being ingested and
+        overwrite the sync history. It does not wait: its listing and history
+        would be stale by the time the first one finished.
+        """
+        return _file_lock(self.data_dir / ".fetch.lock", wait=False)
 
     def recover_pending(self) -> int:
         """Finish flag recomputation left over by an interrupted ingest.
@@ -687,7 +836,7 @@ def _test_data_table(data: STDFData, results: list[dict], parts: list[dict],
         seq[k] = n + 1
         row = (
             r.get("lot_id", ""), r.get("wafer_id", ""), part_id, p.get("part_seq"),
-            p.get("part_txt", ""), p.get("part_serial", ""), p.get("chip_key", ""),
+            p.get("part_txt", ""), p.get("part_serial", ""), p.get("chip_key", ""), None,
             p.get("x_coord", -32768), p.get("y_coord", -32768), test_num,
             info.get("test_name", ""), info.get("rec_type", "PTR"),
             info.get("lo_limit"), info.get("hi_limit"), info.get("units", ""),
@@ -703,7 +852,7 @@ _PF = {True: "P", False: "F"}
 
 _TD_ORDER = (
     "lot_id", "wafer_id", "part_id", "part_seq", "part_txt", "part_serial", "chip_key",
-    "x_coord", "y_coord", "test_num", "test_name", "rec_type", "lo_limit", "hi_limit",
+    "die_key", "x_coord", "y_coord", "test_num", "test_name", "rec_type", "lo_limit", "hi_limit",
     "units", "result", "passed", "test_flg", "retest_num", "pin_num", "pin_name", "exec_seq",
     "retest_flag",
 )

@@ -80,7 +80,8 @@ FT の CHIP ID は `parts_final` の `c0_*` / `c1_*` / `chip_status` 列（別�
 
 `parts_final` / `test_data_final` を結合するときは `part_id` を使わない
 （ファイル内連番で、部分リテストでは別ダイに振り直される）。両ビューの
-`die_key`（CP=座標 / FT=eFuse の `chip_key`、無ければ run 固有 ID）で結合する。
+`die_key`（CP=座標 / FT=eFuse の `chip_key`。eFuse を読む前に落ちたものはバーコードで
+同じパッケージの eFuse につなぐ。つなげなければ run 固有 ID）で結合する。
 `sub_process` が空のストアでも結ばれるよう `IS NOT DISTINCT FROM` を使う:
 
     ON  p.product = td.product AND p.test_category = td.test_category

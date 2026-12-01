@@ -122,7 +122,8 @@ def ft_mir(lot_id: str, start_t: int = 1700000000) -> bytes:
 
 
 def make_ft_stdf(path: Path, lot_id: str, parts: int = 8, fail_part_ids=None,
-                 pkgs=None, with_chipid: bool = True):
+                 pkgs=None, with_chipid: bool = True, no_efuse=None,
+                 with_barcode: bool = True):
     """Generate an FT (Final Test) STDF with 2-die chiplet CHIP ID GDRs.
 
     No WIR (FT has no wafer). Each package gets a PIR, one PTR, per die a
@@ -130,7 +131,10 @@ def make_ft_stdf(path: Path, lot_id: str, parts: int = 8, fail_part_ids=None,
     a PART_TXT barcode. Package `n` always carries the same eFuses, so a retest
     file overlays the first run by chip_key whatever its position is. `pkgs`
     picks/reorders the packages (default range(parts)); `fail_part_ids` are
-    package numbers; `with_chipid=False` omits the GDRs. Returns the expected
+    package numbers; `with_chipid=False` omits the GDRs, `no_efuse` omits them
+    for those package numbers only (failed before the eFuse read);
+    `with_barcode=False` leaves PART_TXT empty. PART_ID is `UNIT<position>`, a
+    per-file counter (not an identity). Returns the expected
     CHIP ID dicts so tests can assert against the parsed/stored output.
     """
     fail_part_ids = set(fail_part_ids or [])
@@ -169,8 +173,8 @@ def make_ft_stdf(path: Path, lot_id: str, parts: int = 8, fail_part_ids=None,
         )
         buf += record(15, 10, ptr)
 
-        barcode = f"2D-{lot_id}-{i:04d}"
-        if with_chipid:
+        barcode = f"2D-{lot_id}-{i:04d}" if with_barcode else ""
+        if with_chipid and i not in set(no_efuse or ()):
             for occ, (die, efuse) in enumerate(zip(("C0", "C1"), package_efuses(i))):
                 buf += gdr_chipid(efuse)
                 buf += gdr_suite(die)

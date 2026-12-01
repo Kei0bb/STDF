@@ -139,9 +139,9 @@ con.execute("""
     GROUP BY lot_id, product, test_category, sub_process
 """)
 
-# ダイ identity: CP=ダイ座標 / FT=eFuse の chip_key（バーコードは使わない）。
-# eFuse の無い FT パッケージは run 固有キーにして、リテスト間で重ねない。
-# 式の単一ソースは mounts.die_key_expr()。
+# ダイ identity: ingest 時に storage が解決して die_key 列に書く（CP=ダイ座標 /
+# FT=eFuse の chip_key。eFuse を読む前に落ちたものはバーコードで同じパッケージの
+# eFuse につなぐ）。die_key が NULL の行（再計算前）だけ mounts.die_key_expr() で補う。
 from stdf_platform.mounts import die_key_expr
 
 # retest_flag は ingest 時に storage.py が書く（0 = そのダイの最新の測定）。
@@ -149,11 +149,13 @@ from stdf_platform.mounts import die_key_expr
 # retest_flag IS NULL（フラグ導入前のファイル）は除外される: wipe + 再 ingest が必要。
 con.execute(f"""
     CREATE OR REPLACE VIEW parts_final AS
-    SELECT *, {die_key_expr()} AS die_key FROM parts WHERE retest_flag = 0
+    SELECT * REPLACE (COALESCE(die_key, {die_key_expr()}) AS die_key)
+    FROM parts WHERE retest_flag = 0
 """)
 con.execute(f"""
     CREATE OR REPLACE VIEW test_data_final AS
-    SELECT *, {die_key_expr()} AS die_key FROM test_data WHERE retest_flag = 0
+    SELECT * REPLACE (COALESCE(die_key, {die_key_expr()}) AS die_key)
+    FROM test_data WHERE retest_flag = 0
 """)
 # wafer_yield_final（gross die 込みの歩留り）は mounts.setup_views() だけが作る。
 # CHIP ID は parts の c0_* / c1_* / chip_status 列で、別ビューは無い。
@@ -665,9 +667,9 @@ JOIN final fn USING (wafer_id, x_coord, y_coord);
 
 > [!NOTE]
 > これは CP 用（`wafer_id` + 座標で die を一意化）。FT は `wafer_id` / 座標が空で、
-> パッケージの識別は eFuse の `chip_key` です（`part_txt` / `part_serial` は識別に使えません）。
-> FT の結合は `*_final` の `die_key` 列を使ってください。生の `parts` には `die_key` が
-> 無いので、`mounts.die_key_expr()` と同じ式が必要です。
+> パッケージの識別は `die_key` 列です（eFuse の `chip_key`。eFuse を読む前に落ちたものは
+> バーコードで同じパッケージの eFuse につないだ値）。FT の結合は `die_key` を使ってください
+> （生の `parts` / `test_data` にも同じ列があります）。
 
 ### 6-3. リテストでも Fail のままのダイ（恒久不良）
 
@@ -818,8 +820,7 @@ ORDER BY p.soft_bin, td.wafer_id, td.x_coord, td.y_coord, td.test_num, td.exec_s
 > **リテスト前の fail も見たい場合**: `test_data_final` は各ダイの最新の出現（run × part）の
 > 行だけです。過去 run で落ちたテストや、リテストで測らなかったテストは含まれません。全 run を見るには `test_data_final` を
 > 生の `test_data` に置き換え、出力に `td.retest_flag`（0 = 最新 / 1 以上 = 過去）
-> を追加してください（生の `test_data` には `die_key` 列が無いので、`p.die_key` との結合は
-> `mounts.die_key_expr()` の式で自前に作るか、CP なら座標で結合します）。
+> を追加してください（生の `test_data` にも `die_key` 列があるので、そのまま `p.die_key` と結合できます）。
 
 ### 7-5. 複数ロットの歩留り比較
 
@@ -2731,10 +2732,14 @@ wafer / x / y）は GDR の `EN-S0-CHIPID_R`（**5 文字目は数字ゼロ**）
 `parts_final` がそのまま行います。
 
 - **パッケージの identity = `chip_key`**（`"EF|" + 16 桁 16 進`。C0 の eFuse、無ければ C1。
-  eFuse が全 0 / 全 1 の場合や、C0/C1 が複数値の場合は作らない）。`part_txt`（2D
-  バーコード）・`part_serial`（PRR.PART_ID）は **identity に使わない**（表示用ラベル）。
-  `chip_key` の無い FT パッケージはリテスト間で重ならず、各 run が `parts_final` /
-  `test_data_final` に残る。
+  eFuse が全 0 / 全 1 の場合や、C0/C1 が複数値の場合は作らない）。
+- **eFuse を読む前に落ちたパッケージ**（VDF / IDSX などで stop-on-fail）は `chip_key` が空。
+  同じロット・sub_process の別 run で同じバーコード（`part_txt`、無ければ `part_serial`）を
+  持つ part の eFuse につなぎ、`die_key` はその `FT|EF|...` になる。バーコードを使うのは、
+  そのグループで「値が 2 つの eFuse に割れない・1 つの eFuse が 2 つの値に割れない・
+  eFuse 付きで 2 run に出たパッケージがある（裏付け）」を満たすときだけ（ファイル内連番の
+  PART_ID などは自動で外れる）。eFuse がどの run にも無ければ `FT|BC|<バーコード>`、
+  どちらも使えなければ run 固有の `FT|NOEF|...`（リテスト間で重ならない）。
 - C0 / C1 の区別は CHIP ID の直後（最大 64 GDR 先まで）のテストタイム GDR
   （`CHIPID_NRD0_C0:...` / `C1`）の名前で決まる。GDR の出現順や tester の site とは無関係。
 - 列: `c{0,1}_chipid_hex` / `_origin_fab` / `_origin_lot` / `_origin_wafer` / `_origin_x` /
@@ -2992,7 +2997,7 @@ ORDER BY origin_lot, origin_wafer, origin_y, origin_x;
 - 出自座標は CP のプローブ座標系です。CP 側の実測値と重ねたい場合は 9-8 を使うと
   同じ die の CP 結果に突き合わせられます。
 - CHIP ID の無いパッケージはこのクエリでは何も返りません。
-  `part_txt` の有無は関係ありません（バーコードは結合キーではない）。
+  `part_txt` の有無は関係ありません（ここでの結合は eFuse の値）。
 
 ---
 

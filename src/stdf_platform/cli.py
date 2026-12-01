@@ -2,6 +2,8 @@
 
 import sys
 import shutil
+import time
+from ftplib import all_errors as FTP_ERRORS
 from pathlib import Path
 
 import click
@@ -430,6 +432,38 @@ def _stale_views(conn, registered: list[str],
 
 
 @db.command()
+@click.option("--product", "-p", default=None, help="この製品だけ")
+@click.option("--test-category", "-c", default=None, type=click.Choice(["CP", "FT"]),
+              help="CP / FT だけ")
+@click.pass_context
+def reflag(ctx, product, test_category):
+    """Recompute retest_flag and die_key of every lot/wafer group in place.
+
+    Needed after a change to how retests are overlaid (e.g. the FT barcode
+    link to the eFuse), instead of wiping and re-ingesting: the flags and
+    die_key are a pure function of the stored files. Takes the ingest lock,
+    so it waits for a running ingest and blocks new ones while it runs.
+    """
+    from .storage import ParquetStorage
+
+    config: Config = ctx.obj["config"]
+    storage = ParquetStorage(config.storage)
+
+    def _busy():
+        console.print("  [yellow]Another ingest is running on this data dir; waiting...[/yellow]")
+
+    with storage.ingest_lock(on_wait=_busy):
+        groups = storage.iter_groups(product, test_category)
+        console.print(f"Recomputing {len(groups)} lot/wafer group(s)...")
+        for i, g in enumerate(groups, 1):
+            storage._recompute_flags(*g)
+            if i % 50 == 0:
+                console.print(f"  {i}/{len(groups)}")
+        storage.recover_pending()
+    console.print(f"[green]✓[/green] Recomputed {len(groups)} group(s)")
+
+
+@db.command()
 @click.option("--refresh", is_flag=True,
               help="ビューを強制的に再登録する(通常は不要 — 変化が必要なときは自動検出される)")
 @click.pass_context
@@ -553,11 +587,14 @@ def _run_ingest_batch(
     allow_truncated: bool = False,
     on_done=None,
     sub_process: str | None = None,
+    prior_failures: list | None = None,
 ):
     """Ingest a batch of STDF files using a concurrent subprocess worker pool.
 
     `on_done(result)` runs once per successful file as soon as it finishes
     (e.g. to persist ingest history per file).
+    `prior_failures` are failures of earlier batches of the same run, kept in
+    ingest_failures.json alongside this batch's (they are not returned).
 
     Every ingest path (ingest, ingest-all, fetch) comes through here, so it
     first finishes any flag recomputation an interrupted ingest left behind.
@@ -615,7 +652,7 @@ def _run_ingest_batch(
         {
             "failures": [
                 {"path": str(r.local_path), "remote_path": r.remote_path, "error": r.error}
-                for r in failures
+                for r in [*(prior_failures or []), *failures]
             ]
         },
     )
@@ -641,6 +678,72 @@ def _run_ingest_batch(
 
 
 _CORRUPT_DIR = "_corrupt"
+
+
+def _plan_fetch_batches(
+    new: list[tuple[str, str, str, str]],
+    pending: list[tuple[str, Path, str, str]],
+    batch_size: int,
+) -> list[tuple[list, list]]:
+    """Split a fetch into download -> ingest -> cleanup batches.
+
+    new     - (remote_path, product, test_type, filename), not yet downloaded
+    pending - (remote_path, local_path, product, test_type), downloaded but not
+              ingested; entries whose local file is gone are dropped
+
+    Returns [(new_part, pending_part), ...] of about `batch_size` distinct
+    files each. One (product, lot) is never split - its files must be ingested
+    together, in time order - so a lot larger than `batch_size` is a batch of
+    its own. Lots with pending files come first: they already occupy disk.
+    """
+    from .worker import _lot_key
+
+    groups: dict[tuple[str, str], tuple[list, list]] = {}
+    for entry in pending:
+        _remote, local_path, product, _ttype = entry
+        if local_path.exists():
+            key = (product, _lot_key(local_path))
+            groups.setdefault(key, ([], []))[1].append(entry)
+    for entry in new:
+        _remote, product, _ttype, filename = entry
+        key = (product, _lot_key(Path(filename)))
+        groups.setdefault(key, ([], []))[0].append(entry)
+
+    batches: list[tuple[list, list]] = []
+    size = 0
+    for key in sorted(groups, key=lambda k: (not groups[k][1], k)):
+        new_part, pending_part = groups[key]
+        count = len({entry[0] for entry in (*new_part, *pending_part)})
+        if not batches or size + count > batch_size:
+            batches.append(([], []))
+            size = 0
+        batches[-1][0].extend(new_part)
+        batches[-1][1].extend(pending_part)
+        size += count
+    return batches
+
+
+_RECONNECT_DELAYS = (5, 15, 30)  # seconds before each retry
+
+
+def _reconnect(ftp_config):
+    """Connect for the next batch, riding out a brief refusal or outage.
+
+    The caller disconnects. The last attempt's error propagates.
+    """
+    from .ftp_client import FTPClient
+
+    client = FTPClient(ftp_config)
+    for delay in _RECONNECT_DELAYS:
+        try:
+            client.connect()
+            return client
+        except FTP_ERRORS as e:
+            client.disconnect()
+            console.print(f"[yellow]![/yellow] FTP reconnect failed ({e}); retrying in {delay}s")
+            time.sleep(delay)
+    client.connect()
+    return client
 
 
 def _download_files(
@@ -759,9 +862,11 @@ def _quarantine(compressed_path: Path | None, config) -> Path | None:
 @click.option("--force", "-f", is_flag=True, help="Force re-download even if file exists")
 @click.option("--reingest", is_flag=True, help="Re-ingest downloaded files (skip FTP download)")
 @click.option("--retry-corrupt", is_flag=True, help="Retry files previously quarantined as corrupt")
+@click.option("--batch-size", type=click.IntRange(min=1), default=200, show_default=True,
+              help="Files per download -> ingest -> cleanup round (a lot is never split)")
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.pass_context
-def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool, cleanup: bool, force: bool, reingest: bool, retry_corrupt: bool, verbose: bool):
+def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool, cleanup: bool, force: bool, reingest: bool, retry_corrupt: bool, batch_size: int, verbose: bool):
     """
     Fetch STDF files from FTP server with incremental sync.
 
@@ -769,11 +874,26 @@ def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool
     Uses filters from config.yaml, or override with --product and --test-type.
     Use --force to re-download all files.
     Use --reingest to re-ingest previously downloaded files without FTP.
+
+    Downloading and ingesting alternate in rounds of about --batch-size files,
+    so a large fetch never holds all decompressed files on disk at once. Files
+    of one lot stay in the same round. With --no-cleanup the files are kept,
+    so rounds save no disk space.
     """
     from .ftp_client import FTPClient
+    from .storage import LockBusyError, ParquetStorage
 
     config: Config = ctx.obj["config"]
     config.ensure_directories()
+
+    # One fetch per data_dir, held until the command ends. Taken BEFORE the
+    # sync history is read, so it cannot be stale.
+    try:
+        ctx.with_resource(ParquetStorage(config.storage).fetch_lock())
+    except LockBusyError:
+        console.print("[red]Error:[/red] Another `stdf fetch` is running on this data dir. "
+                      "Run it again after it finishes.")
+        sys.exit(1)
 
     # Initialize sync manager
     sync_history_file = config.storage.data_dir / "sync_history.json"
@@ -894,46 +1014,79 @@ def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool
             console.print(f"  Files to download: {len(files)}")
             console.print()
 
-            downloaded, corrupt, failed = _download_files(
-                client, config, sync_manager, files, verbose=verbose
-            )
+            downloaded, corrupt, failed = [], [], []
+            if not ingest:
+                downloaded, corrupt, failed = _download_files(
+                    client, config, sync_manager, files, verbose=verbose
+                )
 
-        console.print(f"\n[green]✓[/green] Downloaded {len(downloaded)} files")
-        if corrupt:
-            console.print(
-                f"[red]![/red] {len(corrupt)} file(s) could not be decompressed and were "
-                f"quarantined in {config.storage.download_dir / _CORRUPT_DIR}"
-            )
-            for remote_path, error in corrupt:
-                console.print(f"    [red]•[/red] {Path(remote_path).name} - {error}")
-            console.print(
-                "  [dim]These are skipped from now on. Ask the source to re-export them, "
-                "then run `stdf fetch --retry-corrupt`.[/dim]"
-            )
-        if failed:
-            console.print(f"[yellow]![/yellow] {len(failed)} file(s) failed to download "
-                          f"(will retry on the next run)")
-            for remote_path, error in failed:
-                console.print(f"    [yellow]•[/yellow] {Path(remote_path).name} - {error}")
+        downloaded_count = len(downloaded)
 
-        # Auto-ingest if enabled
-        if ingest:
-            to_ingest = list(downloaded)
-            pending = sync_manager.get_pending_ingest()
-            downloaded_remotes = {r for r, _, _, _ in downloaded}
-            for remote_path, local_path, prod, ttype in pending:
-                if remote_path not in downloaded_remotes and local_path.exists():
-                    to_ingest.append((remote_path, local_path, prod, ttype))
+        # finally: a later batch may fail to reconnect, and the log must still
+        # report what the earlier ones downloaded, quarantined or lost.
+        try:
+            # Download and ingest alternate batch by batch, so cleanup frees disk
+            # before the next download. The listing connection is closed above and
+            # each batch reconnects: an ingest outlasts the server's idle timeout.
+            if ingest:
+                # Snapshot before downloading: a file that fails to ingest in one
+                # batch is retried by the next run, not by a later batch.
+                batches = _plan_fetch_batches(files, sync_manager.get_pending_ingest(), batch_size)
+                ingest_failures: list = []
+                for number, (new_part, pending_part) in enumerate(batches, 1):
+                    if len(batches) > 1:
+                        console.print(f"\n[bold]Batch [{number}/{len(batches)}][/bold]")
 
-            if to_ingest:
-                retry_count = len(to_ingest) - len(downloaded)
-                if retry_count > 0:
-                    console.print(f"\n[bold]Ingesting files...[/bold] ({retry_count} pending retry)")
-                else:
-                    console.print("\n[bold]Ingesting files...[/bold]")
-                _run_ingest_batch(config, sync_manager, to_ingest, cleanup, verbose)
-            else:
-                console.print("\n[dim]No files to ingest[/dim]")
+                    downloaded = []
+                    if new_part:
+                        client = _reconnect(config.ftp)
+                        try:
+                            downloaded, batch_corrupt, batch_failed = _download_files(
+                                client, config, sync_manager, new_part, verbose=verbose
+                            )
+                        finally:
+                            client.disconnect()
+                        downloaded_count += len(downloaded)
+                        corrupt += batch_corrupt
+                        failed += batch_failed
+
+                    to_ingest = list(downloaded)
+                    downloaded_remotes = {r for r, _, _, _ in downloaded}
+                    for remote_path, local_path, prod, ttype in pending_part:
+                        if remote_path not in downloaded_remotes and local_path.exists():
+                            to_ingest.append((remote_path, local_path, prod, ttype))
+
+                    if to_ingest:
+                        retry_count = len(to_ingest) - len(downloaded)
+                        if retry_count > 0:
+                            console.print(f"\n[bold]Ingesting files...[/bold] ({retry_count} pending retry)")
+                        else:
+                            console.print("\n[bold]Ingesting files...[/bold]")
+                        _, batch_ingest_failures = _run_ingest_batch(
+                            config, sync_manager, to_ingest, cleanup, verbose,
+                            prior_failures=ingest_failures,
+                        )
+                        ingest_failures += batch_ingest_failures
+                    else:
+                        console.print("\n[dim]No files to ingest[/dim]")
+        finally:
+            console.print(f"\n[green]✓[/green] Downloaded {downloaded_count} files")
+            if corrupt:
+                console.print(
+                    f"[red]![/red] {len(corrupt)} file(s) could not be decompressed and were "
+                    f"quarantined in {config.storage.download_dir / _CORRUPT_DIR}"
+                )
+                for remote_path, error in corrupt:
+                    console.print(f"    [red]•[/red] {Path(remote_path).name} - {error}")
+                console.print(
+                    "  [dim]These are skipped from now on. Ask the source to re-export them, "
+                    "then run `stdf fetch --retry-corrupt`.[/dim]"
+                )
+            if failed:
+                console.print(f"[yellow]![/yellow] {len(failed)} file(s) failed to download "
+                              f"(will retry on the next run)")
+                for remote_path, error in failed:
+                    console.print(f"    [yellow]•[/yellow] {Path(remote_path).name} - {error}")
 
         # Everything else has been fetched and ingested; still exit non-zero so
         # the nightly task reports the bad files instead of hiding them.

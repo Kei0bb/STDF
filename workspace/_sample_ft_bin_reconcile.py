@@ -29,8 +29,9 @@ def _(mo):
     4. **サンプル一覧** — 選んだ bin に入ったパッケージを 1 件ずつ(再検の出現も全部)
 
     本プラットフォームの数は **最新=`retest_flag = 0`**(`parts_final` と同じ)。FT のパッケージ同一性は
-    eFuse の `chip_key` のみで、eFuse が無いパッケージは再検でも同一と見なせず**別個に数えられる**
-    (下の「eFuse 無し」の件数がその分)。別 DB が「初回のみ」「全挿入」「バーコード単位」のどれで
+    `die_key`: eFuse の `chip_key`、eFuse を読む前に落ちたものは同じバーコードを持つ別 run の eFuse に
+    つなぐ。どちらでもつなげないものは再検でも同一と見なせず**別個に数えられる**
+    (下の「つなげなかったもの」の件数がその分)。別 DB が「初回のみ」「全挿入」「バーコード単位」のどれで
     数えているかを、この表と見比べて当てる。
     """)
     return
@@ -84,13 +85,18 @@ def _(lot_picker, mo, s):
             COUNT(*) FILTER (WHERE retest_flag = 0 AND passed IS NULL)  AS final_unknown,
             COUNT(*) FILTER (WHERE retest_flag IS NULL)       AS flag_null,
             COUNT(*) FILTER (WHERE chip_key IS NULL OR chip_key = '')   AS no_efuse_all,
+            COUNT(*) FILTER (WHERE (chip_key IS NULL OR chip_key = '')
+                              AND die_key LIKE 'FT|EF|%')       AS linked_efuse,
+            COUNT(*) FILTER (WHERE die_key LIKE 'FT|BC|%'
+                              OR die_key LIKE 'FT|SN|%')        AS linked_barcode,
+            COUNT(*) FILTER (WHERE die_key LIKE 'FT|NOEF|%')    AS unlinked_all,
             COUNT(*) FILTER (WHERE retest_flag = 0
-                              AND (chip_key IS NULL OR chip_key = ''))  AS no_efuse_final
+                              AND die_key LIKE 'FT|NOEF|%')     AS unlinked_final
         FROM (
-            SELECT *, CASE WHEN x_coord = -32768 AND y_coord = -32768
-                      THEN COALESCE(NULLIF(chip_key, ''),
+            SELECT * REPLACE (COALESCE(die_key, CASE WHEN x_coord = -32768 AND y_coord = -32768
+                      THEN 'FT|' || COALESCE(NULLIF(chip_key, ''),
                                     'NOEF|' || CAST(retest_num AS VARCHAR) || '|' || part_id)
-                      END AS die_key
+                      END) AS die_key)
             FROM parts
             WHERE test_category = 'FT' AND lot_id = ? AND sub_process = ?
         )
@@ -117,10 +123,13 @@ def _(lot_picker, mo, s):
     | **全挿入** | **{n}** | `parts` の全行。再検・再挿入を全部足した数(ファイル {len(files)} 個) |
     | **初回のみ** | **{int(pop['first_rows'])}** | `retest_num = 0` の行だけ |
     | **最新(本 DB)** | **{int(pop['final_rows'])}** | `retest_flag = 0`。= `parts_final`。pass {int(pop['final_pass'])} / fail {int(pop['final_fail'])} / 合否無効 {int(pop['final_unknown'])} |
-    | 参考: 一意パッケージ | {int(pop['distinct_pkg'])} | 全挿入を `chip_key`(eFuse)で重ねた数。eFuse 無しは重ならず別個に数える |
+    | 参考: 一意パッケージ | {int(pop['distinct_pkg'])} | 全挿入を `die_key` で重ねた数(eFuse、無ければバーコードでつないだもの) |
 
-    **eFuse 無し** の行: 全挿入 {int(pop['no_efuse_all'])} / うち最新 {int(pop['no_efuse_final'])}
-    {"— これは再検しても同一パッケージと判定できないので、「最新」の母数に**再検の分が二重に入り得る**。" if int(pop['no_efuse_final']) else ""}
+    **eFuse 無し** の行: 全挿入 {int(pop['no_efuse_all'])}。うち
+    バーコードで別 run の eFuse につないだもの {int(pop['linked_efuse'])}、
+    バーコード自体をキーにしたもの {int(pop['linked_barcode'])}、
+    つなげなかったもの {int(pop['unlinked_all'])}(うち最新 {int(pop['unlinked_final'])})
+    {"— つなげなかった行は再検しても同一パッケージと判定できないので、「最新」の母数に**再検の分が二重に入り得る**。" if int(pop['unlinked_final']) else ""}
     {"" if int(pop['flag_null']) == 0 else f"**⚠ retest_flag が NULL の行が {int(pop['flag_null'])} 件**(古いコードで ingest されたファイル。wipe + 再 ingest が必要)。"}
     """)
     mo.vstack([summary, mo.ui.table(files, selection=None, label="このロットの取り込みファイル(retest_num 順)")])
@@ -177,21 +186,21 @@ def _(bin_kind, lot, mo, s, sub):
 
 @app.cell
 def _(col, lot, mo, s, sub):
-    # 3) 再検でパッケージの bin が変わったもの。初回の出現と最新の出現を eFuse で突き合わせる
-    #    (eFuse 無しは突き合わせられないので対象外)。
+    # 3) 再検でパッケージの bin が変わったもの。初回の出現と最新の出現を die_key で突き合わせる
+    #    (つなげなかった NOEF は run ごとに別キーなので対象外)。
     moved = s.q(
         f"""
         WITH occ AS (
-            SELECT chip_key, {col} AS bin, retest_num, retest_flag,
-                   ROW_NUMBER() OVER (PARTITION BY chip_key ORDER BY retest_num, part_seq) AS first_rank
+            SELECT die_key, {col} AS bin, retest_num, retest_flag,
+                   ROW_NUMBER() OVER (PARTITION BY die_key ORDER BY retest_num, part_seq) AS first_rank
             FROM parts
             WHERE test_category = 'FT' AND lot_id = ? AND sub_process = ?
-              AND chip_key IS NOT NULL AND chip_key <> ''
+              AND die_key IS NOT NULL AND die_key NOT LIKE 'FT|NOEF|%'
         ),
         pair AS (
-            SELECT f.chip_key, f.bin AS first_bin, l.bin AS final_bin
+            SELECT f.die_key, f.bin AS first_bin, l.bin AS final_bin
             FROM occ f
-            JOIN occ l ON l.chip_key = f.chip_key AND l.retest_flag = 0
+            JOIN occ l ON l.die_key = f.die_key AND l.retest_flag = 0
             WHERE f.first_rank = 1
         )
         SELECT first_bin AS "初回 bin", final_bin AS "最新 bin", COUNT(*) AS "パッケージ数"
@@ -230,7 +239,7 @@ def _(bin_picker, col, lot, mo, only_final, s, sub):
     # 取り込みファイルは (lot, sub_process, retest_num) で runs に結ぶ(FT は wafer_id='' で 1 run/ファイル)。
     samples = s.q(
         f"""
-        SELECT p.retest_num, p.retest_flag = 0 AS "採用", p.chip_key, p.part_txt, p.part_serial,
+        SELECT p.retest_num, p.retest_flag = 0 AS "採用", p.die_key, p.chip_key, p.part_txt, p.part_serial,
                p.site_num, p.hard_bin, p.soft_bin, p.passed, p.chip_status, r.source_file
         FROM parts p
         LEFT JOIN runs r

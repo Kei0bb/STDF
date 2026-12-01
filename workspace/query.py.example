@@ -94,10 +94,10 @@ q("SELECT * FROM runs WHERE lot_id = ? ORDER BY start_time", [LOT_ID])
 _FINAL_SPECS = {
     # mounts.setup_views と同じ定義: retest_flag = 0 は ingest 時に決めた「最新」の印。
     "parts_final": ("parts", f"""
-        SELECT *, {die_key_expr()} AS die_key
+        SELECT * REPLACE (COALESCE(die_key, {die_key_expr()}) AS die_key)
         FROM (SELECT * FROM parts WHERE retest_flag = 0) {{where}}"""),
     "test_data_final": ("test_data", f"""
-        SELECT *, {die_key_expr()} AS die_key
+        SELECT * REPLACE (COALESCE(die_key, {die_key_expr()}) AS die_key)
         FROM (SELECT * FROM test_data WHERE retest_flag = 0) {{where}}"""),
 }
 

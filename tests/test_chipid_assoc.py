@@ -262,7 +262,9 @@ def test_package_reinserted_in_one_file_counts_once_and_overlays_later_file(tmp_
 
 # 12 ------------------------------------------------------------------------
 
-def test_package_without_chip_id_is_never_overlaid(tmp_path):
+def test_without_any_efuse_the_barcode_is_not_trusted(tmp_path):
+    # No eFuse in the group = no evidence that PART_TXT follows the package,
+    # so nothing is overlaid (per-run NOEF keys).
     a, b = tmp_path / "a.stdf", tmp_path / "b.stdf"
     make_ft_stdf(a, "FTN", parts=3, with_chipid=False)
     make_ft_stdf(b, "FTN", parts=3, with_chipid=False)  # same barcodes
@@ -271,3 +273,90 @@ def test_package_without_chip_id_is_never_overlaid(tmp_path):
         "SELECT retest_num, COUNT(*) FROM parts_final GROUP BY 1 ORDER BY 1").fetchall()
     assert got == [(0, 3), (1, 3)]
     assert conn.execute("SELECT COUNT(*) FROM test_data_final").fetchone()[0] == 6
+
+
+# 13 -- packages that fail before the eFuse read ------------------------------
+
+def _final(conn):
+    return conn.execute(
+        "SELECT part_txt, retest_num, passed, split_part(die_key, '|', 2) "
+        "FROM parts_final ORDER BY part_txt").fetchall()
+
+
+def test_early_fail_without_efuse_links_to_its_efuse_by_barcode(tmp_path):
+    a, b = tmp_path / "a.stdf", tmp_path / "b.stdf"
+    # run 0: pkg0 fails before the eFuse read, pkg1 fails after it
+    make_ft_stdf(a, "FTL", parts=4, fail_part_ids={0, 1}, no_efuse={0})
+    # retest: both pass, eFuse read; positions differ, so PART_ID (UNIT<pos>,
+    # a per-file counter) maps one eFuse to two values and is not used
+    make_ft_stdf(b, "FTL", pkgs=[1, 0])
+    conn = views(tmp_path, a, b)
+    assert _final(conn) == [
+        ("2D-FTL-0000", 1, True, "EF"), ("2D-FTL-0001", 1, True, "EF"),
+        ("2D-FTL-0002", 0, True, "EF"), ("2D-FTL-0003", 0, True, "EF")]
+    # the early-fail part carries the eFuse key of its retest
+    keys = conn.execute(
+        "SELECT retest_num, die_key FROM parts WHERE part_txt = '2D-FTL-0000' "
+        "ORDER BY 1").fetchall()
+    assert keys[0][1] == keys[1][1] and keys[0][1].startswith("FT|EF|")
+    assert conn.execute("SELECT COUNT(*) FROM test_data_final").fetchone()[0] == 4
+    assert conn.execute(
+        "SELECT COUNT(*) FROM parts WHERE die_key LIKE 'FT|SN|%'").fetchone()[0] == 0
+
+
+def test_early_fail_twice_overlays_by_barcode_key(tmp_path):
+    a, b = tmp_path / "a.stdf", tmp_path / "b.stdf"
+    make_ft_stdf(a, "FTB", parts=2, fail_part_ids={0, 1}, no_efuse={0})
+    make_ft_stdf(b, "FTB", pkgs=[1, 0], fail_part_ids={0}, no_efuse={0})  # pkg0 early-fails again
+    conn = views(tmp_path, a, b)
+    assert _final(conn) == [("2D-FTB-0000", 1, False, "BC"), ("2D-FTB-0001", 1, True, "EF")]
+
+
+def test_barcode_needs_evidence_from_a_package_seen_twice_with_efuse(tmp_path):
+    a, b = tmp_path / "a.stdf", tmp_path / "b.stdf"
+    make_ft_stdf(a, "FTE", parts=2, fail_part_ids={0}, no_efuse={0})
+    make_ft_stdf(b, "FTE", pkgs=[0])  # only pkg0 is retested: no package to check against
+    conn = views(tmp_path, a, b)
+    assert _final(conn) == [
+        ("2D-FTE-0000", 0, False, "NOEF"), ("2D-FTE-0000", 1, True, "EF"),
+        ("2D-FTE-0001", 0, True, "EF")]
+
+
+def test_barcode_mapping_to_two_efuses_is_not_used(tmp_path):
+    # Without PART_TXT the only field is PART_ID = UNIT<pos>: pkg1 shows up as
+    # UNIT0001 in run 0 and UNIT0000 in run 1, so the field is rejected.
+    a, b = tmp_path / "a.stdf", tmp_path / "b.stdf"
+    make_ft_stdf(a, "FTC", parts=3, fail_part_ids={0, 1}, no_efuse={0}, with_barcode=False)
+    make_ft_stdf(b, "FTC", pkgs=[1, 0], with_barcode=False)
+    conn = views(tmp_path, a, b)
+    got = conn.execute(
+        "SELECT split_part(die_key, '|', 2), COUNT(*) FROM parts_final GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    assert got == [("EF", 3), ("NOEF", 1)]  # pkg0's early fail stays separate
+
+
+def test_reflag_command_resolves_an_existing_store(tmp_path):
+    from click.testing import CliRunner
+
+    from stdf_platform.cli import main
+
+    a, b = tmp_path / "a.stdf", tmp_path / "b.stdf"
+    make_ft_stdf(a, "FTR2", parts=4, fail_part_ids={0, 1}, no_efuse={0})
+    make_ft_stdf(b, "FTR2", pkgs=[1, 0])
+    views(tmp_path, a, b)
+    # simulate a store flagged by the previous code: die_key absent, flags stale
+    import pyarrow.parquet as pq
+    for f in (tmp_path / "parts").rglob("data.parquet"):
+        t = pq.ParquetFile(f).read()
+        t = t.drop_columns(["die_key"])
+        i = t.schema.get_field_index("retest_flag")
+        import pyarrow as pa
+        t = t.set_column(i, "retest_flag", pa.array([0] * t.num_rows, pa.int64()))
+        pq.write_table(t, f)
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(f"storage:\n  data_dir: {tmp_path.as_posix()}\n")
+    r = CliRunner().invoke(main, ["--config", str(cfg), "db", "reflag"])
+    assert r.exit_code == 0, r.output
+    conn = duckdb.connect()
+    setup_views(conn, tmp_path)
+    assert conn.execute("SELECT COUNT(*) FROM parts_final").fetchone()[0] == 4

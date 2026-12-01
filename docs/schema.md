@@ -173,8 +173,9 @@ GROUP BY lot_id, product, test_category, sub_process
 |------|----|--------|------|
 | part_id | STRING | 自動生成 | `{lot_id}_{wafer_id}_{連番}`（ストリーム順。**ファイルごとに 0 から振り直されるため結合キーに使わない**） |
 | part_seq | INT64 | PIR 順 | ファイル内の PIR の出現順。同じダイがファイル内に 2 回あれば大きい方が新しい |
-| part_txt | STRING | PRR.PART_TXT | 2D バーコード（表示用。identity には使わない） |
-| part_serial | STRING | PRR.PART_ID | テスタが書くユニットシリアル（表示用） |
+| part_txt | STRING | PRR.PART_TXT | 2D バーコード。eFuse の無い FT part を同じパッケージの eFuse につなぐのに使う |
+| part_serial | STRING | PRR.PART_ID | テスタが書くユニットシリアル（`part_txt` が無いときの同じ用途。ファイル内連番なら自動で使われない） |
+| die_key | STRING | 自動算出（ingest 時） | ダイ identity。CP `CP|x|y`、FT `FT|EF|…` / `FT|BC|…` / `FT|SN|…` / `FT|NOEF|…`（下の「リテスト」節） |
 | chip_key | STRING | eFuse（C0、無ければ C1） | FT パッケージの identity。`EF|<16 桁 hex>`。eFuse が無い、または同一ファイル内の複数 part が同じ値で C0/C1 の組が食い違うなら `''`（C0 と C1 が両方一致すれば同じパッケージの再挿入とみなし、key を残して後の part が勝つ） |
 | lot_id | STRING | MIR.LOT_ID | ロットID |
 | wafer_id | STRING | WIR.WAFER_ID | ウェーハID（FT は空） |
@@ -220,9 +221,10 @@ GROUP BY lot_id, product, test_category, sub_process
 | wafer_id | STRING | WIR.WAFER_ID | ウェーハID |
 | part_id | STRING | 自動生成 | ダイID（ファイル内連番。結合には `die_key` を使う） |
 | part_seq | INT64 | `parts.part_seq` | ファイル内の PIR 順 |
-| part_txt | STRING | PRR.PART_TXT | 2D バーコード（表示用） |
-| part_serial | STRING | PRR.PART_ID | ユニットシリアル（表示用） |
-| chip_key | STRING | `parts.chip_key` | FT パッケージ identity |
+| part_txt | STRING | PRR.PART_TXT | 2D バーコード |
+| part_serial | STRING | PRR.PART_ID | ユニットシリアル |
+| chip_key | STRING | `parts.chip_key` | FT パッケージの eFuse キー |
+| die_key | STRING | `parts.die_key` | ダイ identity（同じ part の `parts.die_key`） |
 | x_coord | INT64 | PRR.X_COORD | X座標 |
 | y_coord | INT64 | PRR.Y_COORD | Y座標 |
 | test_num | INT64 | PTR/MPR/FTR.TEST_NUM | テスト番号 |
@@ -270,9 +272,17 @@ lot_id, wafer_id`）ごとに `retest_flag` を `parts` と `test_data` の両�
   **`test_data_final` は勝った出現の測定だけ**で、古い run の行で補わない（stop-on-fail で
   リテストが途中までしか測っていなければ、残りのテストはそのダイに無い）。1 出現のループ
   測定行は同じフラグを共有する（全行残る。区別は `exec_seq`）。
-- ダイ identity（`mounts.die_key_expr()`）: CP は `(x_coord, y_coord)`。FT は eFuse の
-  `chip_key`、無ければその run 固有の `NOEF|<retest_num>|<part_id>`（run をまたいで重ねない）。
-  **バーコード（`part_txt` / `part_serial`）は identity に使わない。**
+- ダイ identity は `_recompute_flags` が解決して `die_key` 列（`parts` / `test_data`）に書く。
+  CP は `CP|x|y`。FT は eFuse の `chip_key`（`FT|EF|…`）。
+  - eFuse を読む前に落ちたパッケージ（VDF / IDSX などで stop-on-fail）は、同じグループの
+    別 run で同じバーコード（`part_txt`、無ければ `part_serial`）を持つ part の eFuse につなぐ。
+  - バーコード列を使うのはグループ内で次をすべて満たすときだけ: 1 つの値が 2 つの eFuse に
+    割れない／1 つの eFuse が 2 つの値に割れない／eFuse 付きで 2 run 以上に出たパッケージが
+    ある（値がパッケージに付いて回る裏付け）。ファイル内連番の PART_ID はここで外れる。
+  - eFuse がどの run にも無いパッケージは、使えるバーコードがあれば `FT|BC|…` / `FT|SN|…`
+    で重ね、無ければ run 固有の `FT|NOEF|<retest_num>|<part_id>`（重ねない）。
+  - 識別方式を変えたときは `stdf db reflag` で既存ストアの `retest_flag` / `die_key` を
+    再計算できる（再 ingest 不要）。
 - `retest_flag IS NULL`（フラグ導入前のファイル）の行は `*_final` から除外される。
   ストアの wipe + 再 ingest が必要（移行パスは無い）。
 

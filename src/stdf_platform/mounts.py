@@ -16,11 +16,12 @@ from pathlib import Path
 import duckdb
 
 
-# FT identity = eFuse の chip_key（C0、なければ C1。parser._part_chip_key）。
-# eFuse が無いパッケージはその run 固有のキー（retest_num + 連番 part_id）に
-# して、リテスト間で重ねない。連番は「ファイル内の何個目か」でしかなく、
-# 重ねると別パッケージを上書きする。バーコード (part_txt / part_serial) は
-# 使わない（運用判断）。CP (座標あり) では CASE が '' を返す。
+# FT identity（行単体で決まる部分）= eFuse の chip_key（C0、なければ C1。
+# parser._part_chip_key）。eFuse が無ければその run 固有のキー（retest_num +
+# 連番 part_id）。実際の identity は storage._recompute_flags が解決して
+# die_key 列に書く: eFuse を読む前に落ちたパッケージは、同じグループの別 run で
+# 同じバーコード（PART_TXT、なければ PART_ID）を持つ part の eFuse につなぐ。
+# この式は die_key が NULL の行（再計算前）の代わり。CP では CASE が '' を返す。
 _FT_IDENTITY = (
     "COALESCE(NULLIF({p}chip_key, ''), "
     "'NOEF|' || CAST({p}retest_num AS VARCHAR) || '|' || {p}part_id)"
@@ -64,9 +65,9 @@ _PARTITION_COLS = [("product", "VARCHAR"), ("test_category", "VARCHAR"),
                    ("sub_process", "VARCHAR")]
 _LATE_COLUMNS = {
     "runs": _PARTITION_COLS,
-    "parts": [("part_serial", "VARCHAR"), ("chip_key", "VARCHAR"),
+    "parts": [("part_serial", "VARCHAR"), ("chip_key", "VARCHAR"), ("die_key", "VARCHAR"),
               ("retest_flag", "BIGINT"), *_PARTITION_COLS],
-    "test_data": [("part_serial", "VARCHAR"), ("chip_key", "VARCHAR"),
+    "test_data": [("part_serial", "VARCHAR"), ("chip_key", "VARCHAR"), ("die_key", "VARCHAR"),
                   *_PARTITION_COLS],
 }
 
@@ -220,7 +221,7 @@ def setup_views(
         # Same flag mechanism as test_data_final (storage._recompute_flags).
         conn.execute(f"""
             CREATE OR REPLACE VIEW parts_final AS
-            SELECT *, {die_key_expr()} AS die_key
+            SELECT * REPLACE (COALESCE(die_key, {die_key_expr()}) AS die_key)
             FROM parts WHERE retest_flag = 0
         """)
         registered.append("parts_final")
@@ -233,7 +234,7 @@ def setup_views(
         # from pre-flag code) are excluded: wipe and re-ingest such a store.
         conn.execute(f"""
             CREATE OR REPLACE VIEW test_data_final AS
-            SELECT *, {die_key_expr()} AS die_key
+            SELECT * REPLACE (COALESCE(die_key, {die_key_expr()}) AS die_key)
             FROM test_data WHERE retest_flag = 0
         """)
         registered.append("test_data_final")

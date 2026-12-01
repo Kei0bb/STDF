@@ -266,6 +266,7 @@ stdf db query "SELECT * FROM lots"               # SQL 直接実行
 stdf db query -f path/to/query.sql               # ファイルから SQL を読む（単一 SELECT）
 stdf db query "SELECT * FROM wafer_yield_final" -o out.csv  # 結果を CSV に書き出す
 stdf db shell                                # DuckDB シェル（2回目以降はカタログ再利用で即起動 / --refresh で再登録）
+stdf db reflag [-p PROD] [-c FT]             # retest_flag / die_key を既存ストアで再計算（ingest ロックを取る）
 ```
 
 ### マルチユーザー解析（共有 marimo サーバ）
@@ -282,7 +283,18 @@ stdf fetch -p SCT101A        # 製品指定
 stdf fetch --force           # 強制再ダウンロード
 stdf fetch --no-ingest       # ダウンロードのみ
 stdf fetch --reingest        # DL済み未 ingest を再試行（FTP接続なし）
+stdf fetch --batch-size 100  # 区切る件数（標準 200）
 ```
+
+`fetch` は約 200 件ごとに「ダウンロード → ingest → 削除」を繰り返すので、大量に取得しても展開後の
+ファイルが一度に全件分たまりません（取り込み待ちのファイルも件数に含みます）。同じロットは分けないため、
+1回の件数は前後します。`--no-cleanup` はファイルを残すのでディスクを節約できません。
+`--no-ingest` と `--reingest` は区切りません。
+
+区切りごとの FTP 再接続に失敗した場合は、5・15・30 秒おいて再試行します。それでも繋がらなければ
+終了コード 1 で終わり、残りは次回の実行で取得します。`fetch` はデータディレクトリごとに同時に1つだけです
+（`var/data/.fetch.lock`）。実行中に別の `fetch` を起動すると、待たずにエラーで終了します。
+実行中は、ダウンロード先を `ingest-all` で取り込まないでください（ダウンロード途中のファイルを読むことがあります）。
 
 ### 定期実行（Windows 11 — Task Scheduler）
 
@@ -357,6 +369,13 @@ schtasks /Change /TN STDF_DailyFetch /ENABLE
 `sync_history.json` も `var/data` にあるので一緒に消える（＝全ファイルが未取得扱いになり、取り直しになる）。
 手元に元ファイルが残っているなら、`var/data` を消してから `stdf ingest-all <dir> -p <製品> -r` でもよい。
 
+リテストの重ね方（`retest_flag` / `die_key`）だけが変わったときは wipe は要らない。
+保存済みのファイルから計算し直せる:
+
+```cmd
+uv run stdf db reflag -c FT     REM FT の全ロットを再計算（夜間 ingest 中なら終わるまで待つ）
+```
+
 ---
 
 ## リテスト対応
@@ -367,7 +386,7 @@ schtasks /Change /TN STDF_DailyFetch /ENABLE
 | `test_rev` | ファイル名（Rev04等） |
 | `retest_num` | 既存データから自動計算（0=初回, 1,2…=リテスト）。同じ `source_file` の再 ingest は自分の番号を上書き |
 | `parts.retest_flag` / `test_data.retest_flag` | ingest 時に自動算出（0=そのダイの最新の測定）。run の MIR 開始時刻 → `retest_num` → ファイル内 PIR 順で決まり、ingest 順に依存しない。`parts_final` / `test_data_final` は `retest_flag = 0` の単純フィルタ。`test_data_final` は勝った run の行だけ（古い run で補わない） |
-| ダイの同一性（`die_key`） | CP = ウェーハ + X/Y。FT = eFuse の CHIP ID（C0、なければ C1。同じファイルに同じ C0+C1 が 2 回あれば再挿入として後の part）。eFuse の無い FT パッケージはリテスト間で重ねない（初回・リテストの両方が残る）。バーコード（`part_txt`）は使わない |
+| ダイの同一性（`die_key`） | ingest 時に解決して列に保存。CP = ウェーハ + X/Y。FT = eFuse の CHIP ID（C0、なければ C1）。eFuse を読む前に落ちたパッケージは、別 run で同じバーコード（PART_TXT、なければ PART_ID）を持つ part の eFuse につなぐ（バーコードが eFuse と矛盾せず、裏付けがあるロットだけ）。つなげなければ run ごとに別扱い。同じファイルに同じ C0+C1 が 2 回あれば再挿入として後の part |
 | `test_data.exec_seq` | ingest 時に自動算出（run 内 0 始まり出現順）。ループ計測（OTP ダンプ等）の各回を区別 |
 
 ---
