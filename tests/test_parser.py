@@ -88,6 +88,24 @@ def test_parser_keeps_prr_part_id(tmp_path):
     assert [p["part_serial"] for p in data.parts] == ["UNIT0000", "UNIT0001"]
 
 
+def test_truncated_file_drops_measurements_of_the_unfinished_part(tmp_path):
+    """PRR が無い部品の測定値は parts に出ないまま test_data に残るので捨てる。"""
+    make_ft_stdf(tmp_path / "ok.stdf", lot_id="FL", parts=3)
+    raw = (tmp_path / "ok.stdf").read_bytes()
+    pos, last_prr = 0, 0
+    while pos + 4 <= len(raw):
+        rec_len, typ, sub = struct.unpack("<HBB", raw[pos:pos + 4])
+        if (typ, sub) == (5, 20):
+            last_prr = pos
+        pos += 4 + rec_len
+    (tmp_path / "cut.stdf").write_bytes(raw[:last_prr + 2])
+
+    data = STDFParser().parse(tmp_path / "cut.stdf", allow_truncated=True)
+
+    assert len(data.parts) == 2
+    assert {r["part_id"] for r in data.test_results} == {p["part_id"] for p in data.parts}
+
+
 # ── TEST_FLG / OPT_FLAG / PART_FLG ──────────────────────────────────────
 
 def _ptr(test_flg: int, opt_flag: int, value: float = 1.0, lo: float = 0.0,

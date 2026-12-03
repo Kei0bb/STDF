@@ -193,7 +193,7 @@ stdf ingest-all ./var/downloads -p SCT101A
 stdf ingest-all ./var/downloads -p SCT101A -r        # 下位フォルダも（_ で始まるフォルダは除外）
 stdf ingest-all ./var/downloads -p SCT101A --workers 8 --timeout 600
 stdf ingest-all ./var/downloads -p SCT101A --force   # 全ファイル強制再取り込み
-stdf ingest-all ./var/downloads -p SCT101A --allow-truncated  # 途中で切れたファイルも完全なレコードまで取り込む
+stdf ingest-all ./var/downloads -p SCT101A --allow-truncated  # 途中で切れたファイルも完全なレコードまで取り込む（測定途中の部品は除く）
 ```
 
 - 対象は `*.stdf` / `*.std` / `*.stdf.gz` / `*.std.gz`（大文字小文字を区別しない。`--glob` で上書き可）。
@@ -284,6 +284,7 @@ stdf fetch --force           # 強制再ダウンロード
 stdf fetch --no-ingest       # ダウンロードのみ
 stdf fetch --reingest        # DL済み未 ingest を再試行（FTP接続なし）
 stdf fetch --batch-size 100  # 区切る件数（標準 200）
+stdf fetch --retry-corrupt   # 打ち切った壊れたファイルも取り直す
 ```
 
 `fetch` は約 200 件ごとに「ダウンロード → ingest → 削除」を繰り返すので、大量に取得しても展開後の
@@ -295,6 +296,21 @@ stdf fetch --batch-size 100  # 区切る件数（標準 200）
 終了コード 1 で終わり、残りは次回の実行で取得します。`fetch` はデータディレクトリごとに同時に1つだけです
 （`var/data/.fetch.lock`）。実行中に別の `fetch` を起動すると、待たずにエラーで終了します。
 実行中は、ダウンロード先を `ingest-all` で取り込まないでください（ダウンロード途中のファイルを読むことがあります）。
+
+壊れたファイル（gzip として展開できない・0 バイト・STDF でない・途中で切れている）は
+手元に残さず削除し、以後の `fetch` でサーバーから取り直します。送り元が同じ名前で
+出し直せば、そのまま取り込まれます。5 回取り直しても壊れていれば打ち切り、`var/data/fetch_abandoned.json`
+に記録して、それ以降は表示もしません（`--retry-corrupt` でもう一度試せます）。
+壊れたファイルがあった実行は終了コード 1 です。タイムアウトなどその他の ingest 失敗は、
+手元のファイルを残して次回の `fetch` で再試行します。
+
+途中で切れたファイルを完全な部分だけ取り込むには、ダウンロードだけして手動で取り込みます
+（打ち切り済みなら `fetch` に `--retry-corrupt` を足す）。測定の途中だった部品は入りません。
+
+```bash
+stdf fetch --no-ingest
+stdf ingest var/downloads/<製品>/<種別>/<ファイル名> -p <製品> --allow-truncated
+```
 
 ### 定期実行（Windows 11 — Task Scheduler）
 

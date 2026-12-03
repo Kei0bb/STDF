@@ -59,11 +59,12 @@ def _client(files: dict[str, bytes]) -> FTPClient:
 
 @pytest.mark.parametrize("make_bytes", [
     _bad_crc_gz_bytes, _broken_stream_gz_bytes, _truncated_gz_bytes,
-], ids=["bad_crc", "broken_deflate", "truncated"])
+    lambda: b"", lambda: gzip.compress(b""),
+], ids=["bad_crc", "broken_deflate", "truncated", "zero_byte_gz", "gz_of_nothing"])
 def test_corrupt_gz_raises_typed_error_and_leaves_no_partial_stdf(tmp_path, make_bytes):
     """The half-written .stdf is the dangerous leftover: `ingest-all` would
     silently ingest it as if it were a complete file. The .gz itself is kept
-    and handed to the caller so it can be quarantined."""
+    and handed to the caller so it can be deleted."""
     client = _client({"/r/bad.stdf.gz": make_bytes()})
 
     with pytest.raises(CorruptDownloadError) as excinfo:
@@ -113,9 +114,16 @@ def test_transient_error_is_not_quarantined(tmp_path):
     assert not sync.is_downloaded("/r/x.stdf.gz")
 
 
-def test_fetch_command_survives_and_then_skips(tmp_path, monkeypatch):
+def test_empty_plain_download_is_corrupt(tmp_path):
+    client = _client({"/r/empty.stdf": b""})
+    with pytest.raises(CorruptDownloadError) as excinfo:
+        client.download_file("/r/empty.stdf", tmp_path)
+    assert excinfo.value.compressed_path == tmp_path / "empty.stdf"
+
+
+def test_fetch_command_survives_a_corrupt_file(tmp_path, monkeypatch):
     """End-to-end through the real `stdf fetch`: the bad file must not stop the
-    run, must exit non-zero the first time, and must not be re-downloaded."""
+    run and must exit non-zero; only the bad one is fetched again next time."""
     from click.testing import CliRunner
 
     from stdf_platform import cli
@@ -154,11 +162,12 @@ def test_fetch_command_survives_and_then_skips(tmp_path, monkeypatch):
     assert "bad.stdf.gz" in first.output
     assert fake.fetched == ["/r/bad.stdf.gz", "/r/good.stdf.gz"]  # good one still fetched
     assert (config.storage.download_dir / "P" / "FT" / "good.stdf").exists()
-    assert (config.storage.download_dir / cli._CORRUPT_DIR / "bad.stdf.gz").exists()
+    assert [p.name for p in config.storage.download_dir.rglob("*") if p.is_file()] == [
+        "good.stdf"]                                   # 壊れた .gz は残さない
 
     second = runner.invoke(cli.main, ["fetch", "--no-ingest"])
-    assert second.exit_code == 0, second.output        # nothing bad happened
-    assert fake.fetched == ["/r/bad.stdf.gz", "/r/good.stdf.gz"]  # no re-download
+    assert second.exit_code == 1, second.output        # still broken at the source
+    assert fake.fetched == ["/r/bad.stdf.gz", "/r/good.stdf.gz", "/r/bad.stdf.gz"]
 
 
 def test_partial_download_is_removed_on_transfer_failure(tmp_path):

@@ -1,7 +1,6 @@
 """CLI interface for STDF Platform."""
 
 import sys
-import shutil
 import time
 from ftplib import all_errors as FTP_ERRORS
 from pathlib import Path
@@ -134,7 +133,7 @@ def _collect_ingest_files(directory: Path, glob: str | None, recursive: bool) ->
 
     Default selection: *.stdf, *.std, *.stdf.gz, *.std.gz (case-insensitive).
     `glob` overrides it. `recursive` walks subdirectories but never enters one
-    whose name starts with `_` (e.g. downloads/_corrupt).
+    whose name starts with `_` (e.g. a downloads/_corrupt left by older versions).
     """
     def match(name: str) -> bool:
         return name.lower().endswith(_STDF_SUFFIXES)
@@ -658,8 +657,12 @@ def _run_ingest_batch(
     )
 
     console.print(f"\n[green]✓[/green] Ingested {len(successes)} files")
-    if failures:
-        console.print(f"[yellow]![/yellow] {len(failures)} files failed (will retry on next fetch)")
+    broken = sum(r.bad_file for r in failures)
+    if broken:
+        console.print(f"[red]![/red] {broken} broken file(s) (not a complete STDF V4 file)")
+    if len(failures) > broken:
+        console.print(f"[yellow]![/yellow] {len(failures) - broken} files failed "
+                      "(will retry on next fetch)")
 
     if cleanup and successes:
         console.print("\n[bold]Cleaning up source files...[/bold]")
@@ -675,9 +678,6 @@ def _run_ingest_batch(
         console.print(f"[green]✓[/green] Deleted {cleaned} source files")
 
     return successes, failures
-
-
-_CORRUPT_DIR = "_corrupt"
 
 
 def _plan_fetch_batches(
@@ -755,14 +755,13 @@ def _download_files(
 ) -> tuple[list[tuple[str, Path, str, str]], list[tuple[str, str]]]:
     """Download every candidate, surviving files that turn out to be corrupt.
 
-    A .gz whose stream is broken at the source cannot be recovered by retrying,
-    so it is moved to downloads/_corrupt/ and recorded in the sync history -
-    otherwise it is re-downloaded on every run. One bad file must never stop
-    the files behind it from being fetched.
+    A broken download (bad gzip stream, empty) is deleted and counted in the
+    sync history; later runs fetch it again until it runs out of attempts.
+    One bad file must never stop the files behind it from being fetched.
 
     Returns (downloaded, corrupt, failed):
       downloaded - (remote_path, local_path, product, test_type)
-      corrupt    - (remote_path, error) quarantined, never retried automatically
+      corrupt    - (remote_path, error) broken at the source, deleted
       failed     - (remote_path, error) transient, retried on the next run
     """
     from rich.progress import BarColumn
@@ -796,13 +795,12 @@ def _download_files(
                 try:
                     local_file = client.download_file(remote_path, local_dir, decompress=True)
                 except CorruptDownloadError as e:
-                    quarantined = _quarantine(e.compressed_path, config)
+                    _discard(e.compressed_path)
                     sync_manager.mark_corrupt(
                         remote_path=remote_path,
                         product=prod,
                         test_type=ttype,
                         error=e.reason,
-                        quarantine_path=quarantined,
                     )
                     corrupt.append((remote_path, e.reason))
                     progress.update(dl_task, advance=1, description=f"Corrupt {filename}")
@@ -826,10 +824,6 @@ def _download_files(
                     test_type=ttype,
                     save=False,
                 )
-                # A --retry-corrupt run that succeeds clears the quarantine record.
-                if sync_manager.is_corrupt(remote_path):
-                    sync_manager.clear_corrupt(remote_path)
-
                 downloaded.append((remote_path, local_file, prod, ttype))
                 progress.update(dl_task, advance=1, description=f"Downloaded {filename}")
 
@@ -838,19 +832,57 @@ def _download_files(
     return downloaded, corrupt, failed
 
 
-def _quarantine(compressed_path: Path | None, config) -> Path | None:
-    """Move a corrupt download out of the ingest path, keeping it for analysis."""
-    if compressed_path is None or not compressed_path.exists():
-        return None
-    dest_dir = config.storage.download_dir / _CORRUPT_DIR
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / compressed_path.name
+def _drop_bad_ingests(sync_manager, failures) -> list[tuple[str, str]]:
+    """Delete downloaded files that turned out not to be complete STDF files.
+
+    Returns (remote_path, error) of each, for the end-of-run report.
+    """
+    pending = {r: (p, t) for r, _, p, t in sync_manager.get_pending_ingest()}
+    bad: list[tuple[str, str]] = []
+    for result in failures:
+        if not result.bad_file or result.remote_path not in pending:
+            continue
+        product, ttype = pending[result.remote_path]
+        error = result.error.removeprefix(f"{result.local_path.name}: ")
+        _discard(result.local_path)
+        sync_manager.mark_corrupt(result.remote_path, product, ttype, error)
+        bad.append((result.remote_path, error))
+    return bad
+
+
+def _report_corrupt(config, sync_manager, corrupt: list[tuple[str, str]]) -> None:
+    """List this run's broken files and rewrite fetch_abandoned.json.
+
+    Like ingest_failures.json it is always written, even when empty.
+    """
+    from .atomic import atomic_write_json
+    from .sync_manager import MAX_CORRUPT_ATTEMPTS
+
+    record = config.storage.data_dir / "fetch_abandoned.json"
+    atomic_write_json(record, {"files": sync_manager.get_abandoned()})
+    if not corrupt:
+        return
+
+    attempts = {e["remote_path"]: e.get("attempts", 1) for e in sync_manager.get_corrupt()}
+    console.print(f"[red]![/red] {len(corrupt)} broken file(s), deleted")
+    for remote_path, error in corrupt:
+        n = attempts[remote_path]
+        count = f"{n}/{MAX_CORRUPT_ATTEMPTS}" if n <= MAX_CORRUPT_ATTEMPTS else str(n)
+        console.print(f"    [red]•[/red] {Path(remote_path).name} - {error} (attempt {count})")
+    console.print("  [dim]Ask the source to re-export them; the next fetch downloads them again.[/dim]")
+    if any(attempts[r] >= MAX_CORRUPT_ATTEMPTS for r, _ in corrupt):
+        console.print(f"  [yellow]Giving up after {MAX_CORRUPT_ATTEMPTS} attempts; recorded in "
+                      f"{record} (--retry-corrupt to try again)[/yellow]")
+
+
+def _discard(path: Path | None) -> None:
+    """Delete a broken download; the server copy is what gets retried."""
+    if path is None:
+        return
     try:
-        shutil.move(str(compressed_path), str(dest))
-    except OSError:
-        compressed_path.unlink(missing_ok=True)
-        return None
-    return dest
+        path.unlink(missing_ok=True)
+    except OSError as e:  # e.g. held open by another process on Windows
+        console.print(f"[yellow]![/yellow] Could not delete {path}: {e}")
 
 
 @main.command()
@@ -861,7 +893,7 @@ def _quarantine(compressed_path: Path | None, config) -> Path | None:
 @click.option("--cleanup/--no-cleanup", default=True, help="Delete source files after successful ingest")
 @click.option("--force", "-f", is_flag=True, help="Force re-download even if file exists")
 @click.option("--reingest", is_flag=True, help="Re-ingest downloaded files (skip FTP download)")
-@click.option("--retry-corrupt", is_flag=True, help="Retry files previously quarantined as corrupt")
+@click.option("--retry-corrupt", is_flag=True, help="Also retry broken files fetch has given up on")
 @click.option("--batch-size", type=click.IntRange(min=1), default=200, show_default=True,
               help="Files per download -> ingest -> cleanup round (a lot is never split)")
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
@@ -911,7 +943,8 @@ def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool
             return
 
         console.print(f"  Pending files: {len(pending)}")
-        _run_ingest_batch(config, sync_manager, pending, cleanup, verbose)
+        _, failures = _run_ingest_batch(config, sync_manager, pending, cleanup, verbose)
+        _report_corrupt(config, sync_manager, _drop_bad_ingests(sync_manager, failures))
         return
 
     console.print(f"\n[bold]STDF Platform - Fetch from FTP[/bold]")
@@ -988,21 +1021,11 @@ def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool
                     console.print(f"  [dim]Skipping {skipped} already downloaded files[/dim]")
                 files = new_files
 
-            # Filter out files quarantined as unrecoverable. Retrying them only
-            # re-downloads the same broken bytes; they need a re-export first.
+            # Broken files are downloaded again until they run out of attempts.
+            # They go last so they cannot use up --limit ahead of new files.
             if not retry_corrupt:
-                kept = [(f, p, t, n) for f, p, t, n in files if not sync_manager.is_corrupt(f)]
-                quarantined = len(files) - len(kept)
-                if quarantined > 0:
-                    console.print(
-                        f"  [yellow]Skipping {quarantined} file(s) quarantined as corrupt[/yellow] "
-                        f"[dim](re-export at the source, then --retry-corrupt)[/dim]"
-                    )
-                    for entry in sync_manager.get_corrupt():
-                        console.print(
-                            f"    [dim]• {Path(entry['remote_path']).name} - {entry['error']}[/dim]"
-                        )
-                files = kept
+                files = [x for x in files if not sync_manager.is_abandoned(x[0])]
+            files.sort(key=lambda x: sync_manager.is_corrupt(x[0]))
 
             if limit:
                 files = files[:limit]
@@ -1023,7 +1046,7 @@ def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool
         downloaded_count = len(downloaded)
 
         # finally: a later batch may fail to reconnect, and the log must still
-        # report what the earlier ones downloaded, quarantined or lost.
+        # report what the earlier ones downloaded, found broken or lost.
         try:
             # Download and ingest alternate batch by batch, so cleanup frees disk
             # before the next download. The listing connection is closed above and
@@ -1067,21 +1090,12 @@ def fetch(ctx, product: tuple, test_type: tuple, limit: int | None, ingest: bool
                             prior_failures=ingest_failures,
                         )
                         ingest_failures += batch_ingest_failures
+                        corrupt += _drop_bad_ingests(sync_manager, batch_ingest_failures)
                     else:
                         console.print("\n[dim]No files to ingest[/dim]")
         finally:
             console.print(f"\n[green]✓[/green] Downloaded {downloaded_count} files")
-            if corrupt:
-                console.print(
-                    f"[red]![/red] {len(corrupt)} file(s) could not be decompressed and were "
-                    f"quarantined in {config.storage.download_dir / _CORRUPT_DIR}"
-                )
-                for remote_path, error in corrupt:
-                    console.print(f"    [red]•[/red] {Path(remote_path).name} - {error}")
-                console.print(
-                    "  [dim]These are skipped from now on. Ask the source to re-export them, "
-                    "then run `stdf fetch --retry-corrupt`.[/dim]"
-                )
+            _report_corrupt(config, sync_manager, corrupt)
             if failed:
                 console.print(f"[yellow]![/yellow] {len(failed)} file(s) failed to download "
                               f"(will retry on the next run)")

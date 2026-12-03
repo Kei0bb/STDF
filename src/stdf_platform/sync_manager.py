@@ -7,6 +7,9 @@ from typing import Optional
 
 from .atomic import atomic_write_json
 
+# fetch downloads a broken file this many times, then leaves it alone
+MAX_CORRUPT_ATTEMPTS = 5
+
 
 class SyncManager:
     """Manages sync history for FTP downloads."""
@@ -103,6 +106,7 @@ class SyncManager:
         if remote_path in self._history["files"]:
             self._history["files"][remote_path]["ingested"] = True
             self._history["files"][remote_path]["ingested_at"] = datetime.now().isoformat()
+            self._history["corrupt"].pop(remote_path, None)  # fixed at the source
             if save:
                 self._save()
 
@@ -128,15 +132,21 @@ class SyncManager:
         """Get count of downloaded files."""
         return len(self._history["files"])
 
-    # ── corrupt (unrecoverable) files ─────────────────────────────────────
+    # ── corrupt files ─────────────────────────────────────────────────────
     #
-    # A file whose gzip stream is broken at the source can never be recovered
-    # by re-downloading. Without a record of that, `fetch` retries it on every
-    # run and - since it used to abort the run - blocked every file behind it.
+    # Broken at the source (bad gzip stream, empty, truncated STDF): reading the
+    # local copy again cannot help, but the source may re-export the file under
+    # the same name. So it is taken out of "files" and downloaded again by later
+    # runs, up to MAX_CORRUPT_ATTEMPTS; after that fetch skips it silently.
 
     def is_corrupt(self, remote_path: str) -> bool:
-        """Check if a file was quarantined as unrecoverable."""
+        """Check if a file is recorded as broken."""
         return remote_path in self._history["corrupt"]
+
+    def is_abandoned(self, remote_path: str) -> bool:
+        """Check if a broken file has used up its attempts."""
+        entry = self._history["corrupt"].get(remote_path)
+        return entry is not None and entry.get("attempts", 1) >= MAX_CORRUPT_ATTEMPTS
 
     def mark_corrupt(
         self,
@@ -144,31 +154,42 @@ class SyncManager:
         product: str,
         test_type: str,
         error: str,
-        quarantine_path: Optional[Path] = None,
-    ) -> None:
-        """Record a file as unrecoverable so later runs skip it.
+    ) -> int:
+        """Record one failed attempt at a broken file. Returns the attempt count.
 
-        Reversible via `clear_corrupt()` - the source is expected to re-export
-        the file to the same remote path once the problem is fixed.
+        Cleared by a successful ingest (mark_ingested) or `clear_corrupt()`.
         """
+        now = datetime.now().isoformat()
+        old = self._history["corrupt"].get(remote_path)
+        attempts = old.get("attempts", 1) + 1 if old else 1
         self._history["corrupt"][remote_path] = {
             "product": product,
             "test_type": test_type,
             "error": error,
-            "quarantine_path": str(quarantine_path) if quarantine_path else None,
-            "detected_at": datetime.now().isoformat(),
+            "attempts": attempts,
+            "first_detected_at": old.get("first_detected_at", old["detected_at"]) if old else now,
+            "detected_at": now,
         }
+        entry = self._history["files"].get(remote_path)
+        if entry is not None and not entry.get("ingested", False):
+            del self._history["files"][remote_path]  # download it again next time
         self._save()
+        return attempts
 
     def get_corrupt(self) -> list[dict]:
-        """List quarantined files, each entry including its remote_path."""
+        """List broken files, each entry including its remote_path."""
         return [
             {"remote_path": remote_path, **entry}
             for remote_path, entry in self._history["corrupt"].items()
         ]
 
+    def get_abandoned(self) -> list[dict]:
+        """Broken files fetch no longer tries."""
+        return [e for e in self.get_corrupt()
+                if self.is_abandoned(e["remote_path"]) and not self.is_downloaded(e["remote_path"])]
+
     def clear_corrupt(self, remote_path: Optional[str] = None) -> int:
-        """Forget quarantined files so they are retried. Returns the count cleared."""
+        """Forget broken files so they are retried. Returns the count cleared."""
         if remote_path is None:
             cleared = len(self._history["corrupt"])
             self._history["corrupt"] = {}

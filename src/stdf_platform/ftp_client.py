@@ -12,9 +12,9 @@ from .config import FTPConfig
 
 
 class CorruptDownloadError(Exception):
-    """A downloaded file could not be decompressed.
+    """A downloaded file is unusable (could not be decompressed, or empty).
 
-    Carries the remote path so the caller can quarantine the file and record it
+    Carries the remote path so the caller can delete the file and record it
     in the sync history instead of aborting the whole run.
     """
 
@@ -197,10 +197,19 @@ class FTPClient:
                     remote_path, f"{type(e).__name__}: {e}", compressed_path=local_path
                 ) from e
 
+            # gzip accepts a 0-byte input without error
+            if decompressed_path.stat().st_size == 0:
+                decompressed_path.unlink()
+                raise CorruptDownloadError(
+                    remote_path, "empty file (0 bytes)", compressed_path=local_path)
+
             # Remove compressed file
             local_path.unlink()
             return decompressed_path
 
+        if local_path.stat().st_size == 0:
+            raise CorruptDownloadError(
+                remote_path, "empty file (0 bytes)", compressed_path=local_path)
         return local_path
 
 

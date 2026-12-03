@@ -25,6 +25,8 @@ from rich.progress import (
     TimeElapsedColumn,
 )
 
+from ._ingest_worker import BAD_FILE_EXIT
+
 console = Console()
 
 # Cap on data/ingest_worker.log before it is rotated to .1 (single backup).
@@ -39,6 +41,7 @@ class IngestResult:
     sub_process: str = "UNKNOWN"
     test_category: str = "OTHER"
     error: str = ""
+    bad_file: bool = False  # the file itself is broken; re-reading cannot help
 
 
 def _run_single(
@@ -123,6 +126,7 @@ def _run_single(
         return IngestResult(
             local_path=local_path, remote_path=None,
             success=False, error=error_msg,
+            bad_file=proc.returncode == BAD_FILE_EXIT,
         )
 
     try:

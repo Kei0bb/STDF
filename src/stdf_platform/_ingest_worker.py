@@ -14,7 +14,8 @@ source_file.
 Outputs JSON to stdout on success:
     {"ok": true, "sub_process": "CP11", "test_category": "CP"}
 
-Exits with code 1 on failure, stderr contains the error message.
+Exits with code 1 on failure (BAD_FILE_EXIT when the file itself is not a
+complete STDF V4 file), stderr contains the error message.
 """
 
 import gzip
@@ -26,6 +27,7 @@ import zlib
 from pathlib import Path
 
 GZIP_ERRORS = (gzip.BadGzipFile, EOFError, zlib.error)
+BAD_FILE_EXIT = 3
 
 
 def _decompress(src: Path, dest_dir: Path) -> Path:
@@ -121,5 +123,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
+        from .parser import STDFFormatError
         print(str(e), file=sys.stderr)
-        sys.exit(1)
+        sys.exit(BAD_FILE_EXIT if isinstance(e, STDFFormatError) else 1)

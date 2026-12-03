@@ -976,7 +976,8 @@ class STDFParser:
 
         Raises STDFFormatError when the file does not start with a FAR, has no
         MIR, or ends inside a record (an interrupted transfer / tester crash);
-        ``allow_truncated=True`` keeps a truncated file's complete records and
+        ``allow_truncated=True`` keeps a truncated file's complete records
+        (minus the measurements of parts still open, i.e. without a PRR) and
         sets ``data.truncated``.
         """
         self.data = STDFData()
@@ -1083,6 +1084,10 @@ class STDFParser:
                     "re-fetch it, or ingest with --allow-truncated")
             logger.warning("%s: truncated; keeping complete records only", name)
             self.data.truncated = True
+            # PRR の無い部品は parts に出ないので、測定値だけ残さない
+            unfinished = {ctx.part_id for ctx in self._open_parts.values()}
+            self.data.test_results = [
+                r for r in self.data.test_results if r["part_id"] not in unfinished]
         self._dedupe_chip_keys()
         # Collapse every SDR's values into one string per field (see SDR_FIELDS).
         for name in SDR_FIELDS:

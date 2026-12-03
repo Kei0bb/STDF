@@ -134,7 +134,9 @@ def test_failures_accumulate_and_are_not_retried_in_same_run(rig):
     f = rig["config"].storage.data_dir / "ingest_failures.json"
     assert [Path(x["path"]).name for x in json.loads(f.read_text())["failures"]] == [
         "BAD1_1.std", "BAD2_1.std"]
-    assert r.exit_code == 0, r.output           # 取り込み失敗の終了コードは今のまま
+    assert r.exit_code == 0, r.output           # 壊れたファイル以外の失敗は今のまま
+    sync = SyncManager(rig["config"].storage.data_dir / "sync_history.json")
+    assert len(sync.get_pending_ingest()) == 2  # 隔離せず、次回そのまま再試行
 
 
 def test_reconnect_gives_up_after_three_retries_and_keeps_finished_batches(rig):
