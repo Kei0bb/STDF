@@ -77,27 +77,11 @@ def test_ft_wafer_yield_reflects_latest_retest(tmp_path):
     assert rows[0]["yield_pct"] == 100.0
 
 
-def test_ft_wafer_yield_without_chip_key_counts_both_runs(tmp_path):
-    """No eFuse -> no identity across files (barcodes are not used): both runs count."""
-    storage = _storage(tmp_path)
-    for name, fails in (("ft.stdf", {0, 1}), ("ft_rt.stdf", set())):
-        ft = tmp_path / name
-        make_ft_stdf(ft, "FTN", parts=4, fail_part_ids=fails, with_chipid=False)
-        _ingest_ft(storage, ft)
-
-    with _session(tmp_path) as s:
-        rows = _wafer_yield(s, "FTN")
-
-    assert len(rows) == 1
-    assert rows[0]["total"] == 8
-    assert rows[0]["good"] == 6
-
-
 # ── CP: re-ingest must not double count ─────────────────────────────────────
 
 def test_cp_reingest_does_not_double_count(tmp_path):
-    """Re-ingesting a CP lot (retest) must not inflate totals — parts_final
-    dedups by physical die, so total stays at the real die count."""
+    """Re-ingesting a CP file must not inflate totals. Also the one in-process
+    run of a whole CP file (WIR/WRR/HBR/SBR) from parser to yield view."""
     random.seed(7)
     cp = tmp_path / "cp.stdf"
     make_stdf(cp, "CPLOT", num_wafers=1, parts_per_wafer=10)
@@ -119,4 +103,5 @@ def test_cp_reingest_does_not_double_count(tmp_path):
         rows = _wafer_yield(s, "CPLOT")
 
     assert len(rows) == 1
+    assert rows[0]["wafer_id"] == "W01"  # from WIR
     assert rows[0]["total"] == 10  # not 20

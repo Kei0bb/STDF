@@ -1,32 +1,13 @@
 """Synthetic Parquet fixtures + helpers shared across analysis tests.
 
 `_write_cp` / `_write_ft` build a minimal Hive-partitioned store that the
-Phase-1 views (setup_views) read directly, so tests need no STDF parsing.
-`_cpk` is the reference process-capability formula the SQL Cpk is checked against.
+views (setup_views) read directly, so tests need no STDF parsing.
 """
 
 from pathlib import Path
-from statistics import mean, pstdev
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-
-
-def _cpk(values, lo, hi) -> float | None:
-    """Process capability. Needs at least one finite limit and >1 sample."""
-    vals = [v for v in values if v is not None]
-    if len(vals) < 2:
-        return None
-    sigma = pstdev(vals)
-    if sigma == 0:
-        return None
-    mu = mean(vals)
-    cands = []
-    if hi is not None:
-        cands.append((hi - mu) / (3 * sigma))
-    if lo is not None:
-        cands.append((mu - lo) / (3 * sigma))
-    return round(min(cands), 3) if cands else None
 
 
 def _write_cp(data_dir: Path):
@@ -35,7 +16,7 @@ def _write_cp(data_dir: Path):
     Flags are written the way storage._recompute_flags would."""
     def parts(wafer, retest, rows):
         p = (data_dir / "parts" / "product=PROD" / "test_category=CP"
-             / "sub_process=CP1" / f"lot_id=LOT1" / f"wafer_id={wafer}"
+             / "sub_process=CP1" / "lot_id=LOT1" / f"wafer_id={wafer}"
              / f"retest={retest}" / "data.parquet")
         p.parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.table(rows), p)

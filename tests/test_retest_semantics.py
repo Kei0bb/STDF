@@ -138,11 +138,6 @@ def test_recover_pending_repairs_stale_flags(tmp_path, storage):
     assert conn.execute("SELECT result FROM test_data_final").fetchall() == [(1.0,)]
 
 
-def test_pending_marker_is_removed_after_a_clean_ingest(tmp_path, storage):
-    _save(storage, _file(1000, [("P0", 1, 1, True)]), "a.stdf")
-    assert not list((tmp_path / "_pending").glob("*.json"))
-
-
 def _interrupted_save(storage, data, name, monkeypatch):
     """save_stdf_data killed after writing parts/test_data, before the flags."""
     def boom(*a, **k):

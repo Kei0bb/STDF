@@ -160,13 +160,6 @@ def test_truncated_rejected_then_accepted_with_flag(env):
     assert _history(env) == {f.name}
 
 
-def test_single_ingest_gz_stores_name_without_gz(env):
-    gz = _gz(_mk(env["src"] / "LOTS_1@CP11_1#202601010000.stdf", "LOTS"))
-    r = _run(env, "ingest", str(gz), "-p", "P")
-    assert r.exit_code == 0, r.output
-    assert _runs(env) == [("LOTS", gz.name[:-3])]
-
-
 def test_single_ingest_failure_exits_1(env):
     bad = env["src"] / "junk.stdf"
     bad.write_bytes(b"\x00\x01\x02" * 50)

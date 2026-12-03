@@ -199,9 +199,11 @@ def test_sample_values_decode_to_xy_wafer_fab(tmp_path):
     conn = views(tmp_path, _write(tmp_path, package(c0, c1)))
     row = conn.execute(
         "SELECT c0_origin_fab, c0_origin_wafer, c0_origin_x, c0_origin_y, c0_origin_lot, "
-        "c1_origin_fab, c1_origin_wafer, c1_origin_x, c1_origin_y, chip_status, chip_warnings "
+        "c1_origin_fab, c1_origin_wafer, c1_origin_x, c1_origin_y, c1_origin_lot, "
+        "chip_status, chip_warnings "
         "FROM parts").fetchone()
-    assert row == ("TSMC1", 6, 292, 105, "E6B156", "TSMC1", 6, 284, 105, "complete", "")
+    assert row == ("TSMC1", 6, 292, 105, "E6B156", "TSMC1", 6, 284, 105, "E6B156",
+                   "complete", "")
 
 
 # 10 ------------------------------------------------------------------------
@@ -280,7 +282,7 @@ def test_without_any_efuse_the_barcode_is_not_trusted(tmp_path):
 def _final(conn):
     return conn.execute(
         "SELECT part_txt, retest_num, passed, split_part(die_key, '|', 2) "
-        "FROM parts_final ORDER BY part_txt").fetchall()
+        "FROM parts_final ORDER BY part_txt, retest_num").fetchall()
 
 
 def test_early_fail_without_efuse_links_to_its_efuse_by_barcode(tmp_path):

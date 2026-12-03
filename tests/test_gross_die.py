@@ -173,8 +173,6 @@ def test_gross_die_qc_fail_bin_bucket(tmp_path, monkeypatch):
     branch with no coverage anywhere. (This used to build the dbt mart of the
     same name; dbt is gone, the query lives in sql/ now.)
     """
-    from stdf_platform.config import ProductConfig
-
     storage = _storage(tmp_path)
     data = _cp_data("LOT1", "W1", 7)  # 7 probed (bin 1), GD 10 → 3 QC
     _save(storage, data)

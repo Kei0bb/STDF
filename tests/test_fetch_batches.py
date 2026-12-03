@@ -137,11 +137,13 @@ def test_failures_accumulate_and_are_not_retried_in_same_run(rig):
     assert r.exit_code == 0, r.output           # 取り込み失敗の終了コードは今のまま
 
 
-def test_reconnect_failure_keeps_finished_batches(rig):
+def test_reconnect_gives_up_after_three_retries_and_keeps_finished_batches(rig):
     rig["listing"] = [_new("A_1.std"), _new("B_1.std")]
     rig["fail_connect"] = set(range(3, 99))     # 一覧, 区切り1, 区切り2 以降は失敗
     r = _fetch("--batch-size", "1")
     assert r.exit_code == 1, r.output
+    assert rig["sleeps"] == [5, 15, 30]
+    assert rig["connects"] == 6                 # 一覧, 区切り1, 区切り2 の 1 回 + 再試行 3 回
     sync = SyncManager(rig["config"].storage.data_dir / "sync_history.json")
     assert sync.is_downloaded("/r/P/A_1.std") and not sync.is_downloaded("/r/P/B_1.std")
     assert sync.get_pending_ingest() == []
@@ -197,15 +199,6 @@ def test_transient_reconnect_failure_is_retried(rig):
     assert r.exit_code == 0, r.output
     assert rig["pools"] == [["A_1.std"], ["B_1.std"]]
     assert rig["sleeps"] == [5]
-
-
-def test_reconnect_gives_up_after_three_retries(rig):
-    rig["listing"] = [_new("A_1.std"), _new("B_1.std")]
-    rig["fail_connect"] = set(range(3, 99))
-    r = _fetch("--batch-size", "1")
-    assert r.exit_code == 1, r.output
-    assert rig["sleeps"] == [5, 15, 30]
-    assert rig["connects"] == 6                 # 一覧, 区切り1, 区切り2 の 1 回 + 再試行 3 回
 
 
 @pytest.mark.parametrize("args", [(), ("--reingest",), ("--no-ingest",)])

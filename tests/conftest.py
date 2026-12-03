@@ -5,7 +5,6 @@
 so its schemas (runs/parts/test_data) are guaranteed to match production,
 including derived columns like `retest_flag`/`exec_seq` and `runs.retest_num`
 that storage.py itself computes.
-(Task 3); reusable by later mart tests (Task 4).
 """
 
 from pathlib import Path

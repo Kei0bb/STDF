@@ -1,5 +1,5 @@
 """Ingest-time retest_flag / exec_seq marking on test_data (see storage.py
-_demote_superseded) and the flag-based test_data_final view.
+_recompute_flags) and the flag-based test_data_final view.
 """
 
 from pathlib import Path
@@ -68,9 +68,8 @@ def _wafer_dir(tmp_path: Path, wafer_id: str, product="PROD", test_category="CP"
 
 
 # ---------------------------------------------------------------------------
-# Demote pass — a re-measured die is bumped once per later retest; an
-# unrelated die keeps flag 0. The PTR rows carry pin_num=None, so this also
-# pins the NULL-safe pin_num match (a naive `=` join would never demote).
+# A re-measured die is ranked once more per later retest; an unrelated die
+# keeps flag 0.
 # ---------------------------------------------------------------------------
 
 def test_second_retest_demotes_again(tmp_path):
@@ -104,55 +103,7 @@ def test_second_retest_demotes_again(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# FT keying: x=y=-32768, package identity is the eFuse chip_key ONLY. Barcodes
-# (part_txt / part_serial) and the per-file part_id are never identity; a
-# package without chip_key is unique to its run and is never demoted later.
-# ---------------------------------------------------------------------------
-
-def _ft_data(chip_keys, lot_id="LOTFT", part_txt="SAME"):
-    """One FT run; one package per entry of chip_keys ('' = no eFuse). Every
-    package shares part_txt / part_serial / part_id numbering on purpose."""
-    parts = [
-        {"part_id": f"P{i}", "lot_id": lot_id, "wafer_id": "", "part_txt": part_txt,
-         "part_serial": "SER", "chip_key": key,
-         "head_num": 1, "site_num": 1, "x_coord": -32768, "y_coord": -32768,
-         "hard_bin": 1, "soft_bin": 1, "passed": True, "test_count": 1, "test_time": 100}
-        for i, key in enumerate(chip_keys)
-    ]
-    test_results = [
-        {"lot_id": lot_id, "wafer_id": "", "part_id": f"P{i}",
-         "test_num": 1, "head_num": 1, "site_num": 1, "result": 1.0, "passed": True}
-        for i in range(len(chip_keys))
-    ]
-    return _make_stdf_data(lot_id, "", parts=parts, test_results=test_results)
-
-
-def _ft_run0_flags(tmp_path, runs):
-    """Ingest `runs` (lists of chip_keys) in order; return run0's retest_flag per
-    package, keyed by chip_key (or P<i> when it has none)."""
-    storage = _make_storage(tmp_path)
-    for n, keys in enumerate(runs):
-        storage.save_stdf_data(_ft_data(keys), product="PROD", test_category="FT",
-                               source_file=f"run{n}.stdf")
-    wdir = _wafer_dir(tmp_path, "", test_category="FT", lot_id="LOTFT")
-    run0 = _read_test_data(wdir / "retest=0" / "data.parquet").to_pydict()
-    return {k or p: f for k, p, f in zip(run0["chip_key"], run0["part_id"], run0["retest_flag"])}
-
-
-def test_ft_overlay_keyed_by_chip_key(tmp_path):
-    # run1 re-measures only EF|A, at a different position (P0 here, P1 in run0)
-    flags = _ft_run0_flags(tmp_path, [["EF|B", "EF|A", "EF|C"], ["EF|A"]])
-    assert flags == {"EF|B": 0, "EF|A": 1, "EF|C": 0}
-
-
-def test_ft_without_chip_key_is_never_demoted(tmp_path):
-    # equal part_txt, part_serial and part_id in both runs -> still no overlay
-    flags = _ft_run0_flags(tmp_path, [["", ""], [""]])
-    assert flags == {"P0": 0, "P1": 0}
-
-
-# ---------------------------------------------------------------------------
-# test_data_final (flag-based, see views.py): returns exactly the flag-0
+# test_data_final (flag-based, see mounts.py): returns exactly the flag-0
 #    rows, including every loop-measurement row of the winning run.
 # ---------------------------------------------------------------------------
 

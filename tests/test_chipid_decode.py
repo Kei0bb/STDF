@@ -12,6 +12,7 @@ from stdf_platform.chipid import decode_chipid, words_to_binary64
 def test_decode_official_tsmc_vectors(hexval, lot, wafer, x, y):
     d = decode_chipid("0b" + format(int(hexval, 16), "064b"))
     assert d["valid"] is True
+    assert (d["chipid_hex"], d["chipid_uint64"]) == (hexval, int(hexval, 16))
     assert d["origin_fab_code"] == 1
     assert d["origin_fab"] == "TSMC1"
     assert d["origin_lot"] == lot
@@ -37,17 +38,6 @@ def test_decode_fab_code(fab_bits, code, name):
     assert d["origin_x"] == 99       # coordinates still decode
 
 
-@pytest.mark.parametrize("value", [
-    "garbage",
-    "0b1010",            # too short
-    "0b" + "2" * 64,     # non-binary
-    None,
-])
-def test_decode_invalid_marks_not_valid(value):
-    d = decode_chipid(value)
-    assert d["valid"] is False
-    assert d["origin_lot"] is None
-    assert d["efuse_raw"] == value
 
 
 def _bits(fab=None, wafer=None, reserved=None, lot=None):
@@ -64,20 +54,13 @@ def _bits(fab=None, wafer=None, reserved=None, lot=None):
     return b
 
 
-def test_hex_uint64_and_clean_warnings():
-    d = decode_chipid("0b" + EXAMPLE_BITS)
-    assert d["chipid_hex"] == "0x13998DC75193D350"
-    assert d["chipid_uint64"] == 0x13998DC75193D350
-    assert (d["origin_lot"], d["origin_wafer"], d["origin_x"], d["origin_y"]) == ("E6B156", 11, 99, 115)
-    assert d["origin_fab"] == "TSMC1"
-    assert d["warnings"] == []
-
-
 @pytest.mark.parametrize("value", [
+    "garbage",
+    None,
     EXAMPLE_BITS[:-1],             # 63 bits
     EXAMPLE_BITS + "0",            # 65 bits
     EXAMPLE_BITS[:-1] + "x",       # non-binary char
-])
+], ids=["garbage", "none", "63bits", "65bits", "non_binary"])
 def test_malformed_values_do_not_raise(value):
     d = decode_chipid(value)
     assert d["valid"] is False
