@@ -58,13 +58,21 @@ marimo は**専用の仮想環境 `var\venv-notebook`** から**直接**起動�
      -LocalPort 2718 -Action Allow -RemoteAddress <利用者のIP or サブネット>
    ```
 
-5. 更新手順: `git pull` → 起動中の窓で Ctrl+C → `marimo_sync.bat` → `start_marimo.bat`。ブラウザが開いていない時間帯に。
-   起動できないときは、前のプロセスがポートを握っていないか `netstat -ano | findstr :2718` で確認する。
+5. バックグラウンド常駐: **`scripts\register_marimo_task.bat`** を1回実行する。
+   Task Scheduler に `STDF Marimo` が登録され、**ログオン時に自動起動**し、
+   失敗時は 1 分おきに最大 3 回再試行する。実行時間の上限は無効にしてある。
+   サーバは `start_marimo_hidden.vbs` 経由で **ウィンドウ無し**で起動し、
+   ログは `var\logs\marimo.log` に出る。
 
-**常駐化はしていない**(ログオン中の窓で動かし、再起動後は手で起動し直す)。サービス化が必要に
-なったら、タスクスケジューラに `scripts\start_marimo.bat` を登録する。そのとき「タスクを停止するまでの時間」を
-**無効**にする(既定の 72 時間で止まる)。**昇格なし(最上位の特権で実行しない)**で動かす —
-カーネルは利用者のコードをそのまま実行するので、管理者トークンを渡さない。
+   - 今すぐ起動 / 停止: `schtasks /Run /TN "STDF Marimo"` / `schtasks /End /TN "STDF Marimo"`
+   - ログ確認: `type var\logs\marimo.log`
+   - 登録解除: `scripts\unregister_marimo_task.bat`
+   - 更新: `git pull` → `scripts\marimo_sync.bat` → `schtasks /End /TN "STDF Marimo"` →
+     `schtasks /Run /TN "STDF Marimo"`
+
+   このタスクは **ログオン中のユーザー権限 / 昇格なし** で動く。
+   カーネルは利用者のコードをそのまま実行するため、管理者トークンを渡さない。
+   マシン再起動後は、そのユーザーがログオンしたタイミングで起きる。
 
 `start_marimo.bat` が渡している主なオプション(確認済み: marimo 0.25.2):
 
@@ -77,11 +85,12 @@ marimo は**専用の仮想環境 `var\venv-notebook`** から**直接**起動�
 | `--host 0.0.0.0` | LAN 公開。ファイアウォールで利用者の範囲に限定すること |
 
 marimo の**実行場所(カレントディレクトリ)と配信先は `workspace\`**。ノートブック内の相対パス
-(`s.run(..., out="x.csv")` など)は `workspace\` を基準に解決される。設定(`config.yaml`)は
+は `workspace\` を基準に解決される。設定(`config.yaml`)は
 `workspace\` から見つからなければリポジトリ直下のものが使われる。
 
-**起動後は Ctrl+C まで画面が止まって見えるのが正常**(サーバが動き続けている)。出力はコンソールだけで、
-ログファイルは作らない。止めるとき Ctrl+C は1回で止まる(バッチが `Terminate batch job (Y/N)?` と聞いたら Y)。効かない場合:
+**フォアグラウンドの `start_marimo.bat` はデバッグ用**。通常運用は上のバックグラウンドタスクを使う。
+フォアグラウンドでは Ctrl+C まで画面が止まって見えるのが正常(サーバが動き続けている)。止めるとき
+Ctrl+C は1回で止まる(バッチが `Terminate batch job (Y/N)?` と聞いたら Y)。効かない場合:
 
 - 窓のタイトルが「選択」で始まっていないか見る(窓をクリックすると QuickEdit の選択状態になり、
   プロセスが一時停止する)。Esc か Enter で解除する。
@@ -93,7 +102,7 @@ marimo の**実行場所(カレントディレクトリ)と配信先は `workspa
 | 症状 | 原因と確認 |
 |---|---|
 | 共有マシン自身で `localhost` / `0.0.0.0` が開けないが IP なら開ける | サーバは IPv4 の `0.0.0.0` で待ち受ける。`localhost` は IPv6(`::1`)に解決されて失敗することがあり、`0.0.0.0` は待ち受けアドレスで接続先としては使えない(Windows)。**`http://127.0.0.1:2718`**(同じ PC)か、起動時に表示される IP を使う。確認: `curl.exe -i http://127.0.0.1:2718/api/status` が `401` を返せばサーバは動いている |
-| ノートブックの保存で `[Errno 13] Permission denied: ...\.marimo\notebook-locks\<hash>.lock` | marimo は保存のたびに `%USERPROFILE%\.marimo\notebook-locks` にロックファイルを作り、そのフォルダを `mkdir(mode=0o700)` で作る。Windows の Python 3.13 ではこれが「作成者も入れない」権限になることがあり(実機で確認: 中のファイル作成も、`takeown` / `icacls` / 削除も拒否)、`workspace\` は書けるのに保存だけ失敗する。**`start_marimo.bat` が起動時にこのフォルダを mode なしで先に作る**ので、新規には起きない。すでに壊れているときは、marimo を止めて **`scripts\marimo_fix_state_dir.bat`**(削除できなければ `.marimo` を `.marimo_broken_*` に改名して退避し、作り直す。残った退避フォルダは管理者が後で消す)。切り分けは `scripts\diag_marimo_save.bat` |
+| ノートブックの保存で `[Errno 13] Permission denied: ...\.marimo\notebook-locks\<hash>.lock` | marimo は保存のたびに `%USERPROFILE%\.marimo\notebook-locks` にロックファイルを作り、そのフォルダを `mkdir(mode=0o700)` で作る。Windows の Python 3.13 ではこれが「作成者も入れない」権限になることがあり(実機で確認: 中のファイル作成も、`takeown` / `icacls` / 削除も拒否)、`workspace\` は書けるのに保存だけ失敗する。**`start_marimo.bat` が起動時にこのフォルダを mode なしで先に作る**ので、新規には起きない。すでに壊れているときは、marimo を止めて **`scripts\marimo_fix_state_dir.bat`**(削除できなければ `.marimo` を `.marimo_broken_*` に改名して退避し、作り直す。残った退避フォルダは管理者が後で消す) |
 | 他の PC からトークン入力までは進むが、ノートブックを開くと `WebAssembly.instantiateStreaming(): expected … bytes, fell off end` | 画面を構成する wasm ファイル(`loro_wasm_bg-*.wasm`、3,240,077 バイト)が**途中で切れて**届いている。サーバ側は全バイトを正しく返すことを確認済み(ローカルと LAN の IP の両方でハッシュ一致)ので、**経路上**(プロキシ、セキュリティ製品、ブラウザ拡張など)で切れている。下の手順で切り分ける |
 
 wasm の切り分けは、**接続元の PC**(`cmd.exe`)で wasm を直接ダウンロードして、サイズと
@@ -127,17 +136,16 @@ certutil -hashfile loro.wasm SHA256
    編集すると保存で作業ツリーが dirty になり、`git pull` が衝突する。
 3. セッションは `AnalysisSession.for_notebook()` で作る(テンプレートのとおり)。
    `mo.sql(...)` は engine を指定しなくても、`lots` / `wafer_yield_final` /
-   `test_data_final` などの実行時ビュー(定義は `mounts.py`)を読める。名前付きクエリは
-   `s.run("fail_ranking", lot=...)`、一覧は `s.queries()`。
-4. **値は SQL に埋め込まない**(f-string 禁止)。条件は `s.run(name, 変数=値)` か
+   `test_data_final` などの実行時ビュー(定義は `mounts.py`)を読める。
+4. **値は SQL に埋め込まない**(f-string 禁止)。条件は
    `s.q("... WHERE x = ?", [値])` で渡す。
-5. 2回使った SQL は `sql/` に `.sql` として昇格(`sql/README.md`)。ブラウザからは git が
-   使えないので、保守者が共有マシンのノートブックを見て commit / push する。
+5. クエリはノートブック内で管理する。ブラウザからは git が使えないので、
+   保守者が共有マシンのノートブックを見て commit / push する。
 6. **パッケージを入れない。** UI から入れても `var\venv-notebook` にだけ入り、次に venv を作り直すと消える。
    必要な依存は保守者が `pyproject.toml` の `notebook` グループに足して `uv.lock` を更新する。
 
 運用ルール: **自分のフォルダ以外のノートブックは編集しない。** 配信されるのは `workspace/` 全体なので、
-共有マシンに置いた個人ファイル(`query.py` など)も他のメンバーから見える。見せたくないものは `workspace/` の外に置く。
+共有マシンに置いた個人ノートブックも他のメンバーから見える。見せたくないものは `workspace/` の外に置く。
 
 同じファイルを2人目が開くと、その人は「reader(閲覧のみ)」としてつながり、1人目と
 同じカーネルを共有する(確認済み)。画面の **Take over** を押すと編集権が移り、
@@ -159,24 +167,12 @@ AI 補完は `pyproject.toml` の `[tool.marimo.ai]` / `[tool.marimo.completion]
   搭載量に合わせて `notebook:` を調整する。
 - ingest / fetch と同じマシンなので、取り込み中は重くなりうる。
 
-## ingest との同居(要検証 — 採用前に Win11 で1回)
+## ingest との同居
 
 ingest は retest の古いファイルを降格するとき、新しい Parquet を `os.replace` で上書きする
-(`storage.py`、約3秒だけリトライして例外)。**Windows では、別プロセス(= marimo のカーネル)が
-同じ Parquet を読んでいる間は、この置換が失敗する可能性がある**(未確認)。失敗すると新旧の
-retest が両方 `retest_flag=0` のまま残り、`test_data_final` に重複が永続する(移行手段は無い)。
-
-採用前に Win11 で次を実行し、PASS / FAIL を確認する(実データは使わない):
-
-```
-uv run python scripts/diag_parquet_lock.py
-```
-
-- `PASS`: スキャン中でも置換できた。現状の運用で問題ない。
-- `FAIL`: 置換が拒否された。**ingest の時間帯(夜間 fetch の前後)は marimo を止める**
-  運用にする(marimo を Ctrl+C で止める → ingest 完了後に起動し直す)。
-
-(Linux では常に PASS になる。意味があるのは Windows での結果。)
+(`storage.py`、約3秒だけリトライして例外)。Win11 実機での実測では、marimo カーネルが同じ
+Parquet を読んでいても置換が成功し、ingest との競合は起きなかった。
+そのため、**夜間 fetch 中も marimo を常時起動しておいてよい**。
 
 ## 未対応のリスク(意図的に後回し)
 
@@ -215,4 +211,4 @@ Windows アカウントを分けられない環境のため、次は現状**防�
 | 入口 | 向く用途 |
 |---|---|
 | 共有 marimo(このドキュメント) | SQL/Python で探索、ノートブックの共有。ブラウザだけ |
-| `workspace/query.py` | 共有マシン上での個人スクラッチ |
+| `stdf db query` / `stdf db shell` | CLI での軽い確認・CSV 出力 |

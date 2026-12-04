@@ -2,7 +2,7 @@
 
     from stdf_platform.analysis import AnalysisSession
     s = AnalysisSession()
-    s.run("fail_ranking", lot="LOT001")     # named queries live in sql/
+    s.q("SELECT * FROM lots ORDER BY start_time DESC LIMIT 10")
 """
 
 from .session import AnalysisSession

@@ -8,8 +8,8 @@ rather than by eye.
 
 Usage (from the project root, on the Win11 data machine):
 
-    uv run python scripts/diag_chipid.py var\\downloads\\...\\file.stdf.gz [more files]
-    uv run python scripts/diag_chipid.py FILE --part 1     # also dump part 1's dies
+    uv run python scripts/inspect_chipid.py var\\downloads\\...\\file.stdf.gz [more files]
+    uv run python scripts/inspect_chipid.py FILE --part 1   # also dump part 1's dies
 
 Output contains counts, CHIP ID values and decoded fab/lot/wafer/x/y only — no
 measurement data.

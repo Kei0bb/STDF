@@ -1,8 +1,7 @@
-# workspace — 個人の一時解析層 / 共有 marimo のノートブック置き場
+# workspace — 共有 marimo のノートブック置き場
 
-ここは各自の自由帳です。`query.py`(`cp query.py.example query.py`)や
-任意の *.py / *.sql を置いてください。**README.md・query.py.example・`_template.py`・`_sample_*.py` 以外は
-git 追跡されません。**
+ここは共有 marimo のノートブック置き場です。`README.md`・`_template.py`・
+`_sample_*.py` 以外は git 追跱されません。
 
 共有 marimo サーバ(`scripts/start_marimo.bat`、運用は `docs/marimo-server.md`)は
 この `workspace/` を配信します。ブラウザからは次のルールで使います。
@@ -16,20 +15,8 @@ git 追跡されません。**
   別 DB と母数 / fail bin 数が合わないとき用。ロット(× sub_process)を選ぶと、母数の内訳(全挿入 / 初回のみ / 最新=本 DB)→
   bin × 数え方 → 再検で bin が変わったパッケージ → bin 別のサンプル一覧、の順に出る。eFuse 無し(再検で重ならない)の件数も出る。
 - `<自分の名前>/` — 個人のノートブック。**自分のフォルダ以外は編集しない。**
-- 値は SQL に埋め込まない(f-string 禁止)。`s.run(name, 変数=値)` か `s.q("... ?", [値])`。
+  クエリはノートブック内で管理する。
+- 値は SQL に埋め込まない(f-string 禁止)。`s.q("... WHERE x = ?", [値])` を使う。
 - パッケージは UI から入れない(`var/venv-notebook` にだけ入り、次の更新で消える)。
 - **注意**: 共有サーバは `workspace/` 直下の `.py` も一覧に出すので、共有マシンに置いた
-  `query.py` などの個人ファイルは他のメンバーからも見える。見せたくないものは `workspace/` の外に置く。
-
-## SQL の熟成ラダー(昇格ルール)
-
-1. **書き捨て(ここ)** — セル実行で探索。`q("SELECT ...")`。
-2. **2回使った SQL → リポジトリ直下の `sql/` へ** — 該当フォルダに `名前.sql` を作る。
-   1行目を `-- 説明` に、条件は `getvariable('lot')`(任意条件は `SET VARIABLE x = NULL;`
-   + `opt_eq()`)。実行: `s.run("名前", lot=..., product=...)` / `out=` で CSV。
-   `sql/` は git 管理。本番機で編集して commit / push する。
-   ビルドも中間生成物も要らない。詳細は `sql/README.md`。
-3. **計算が重くて毎回待てない → 事前計算を検討** — ここまで来るクエリは多くない。
-   実測で遅いと分かってから初めて考えればよい(現状そういうクエリは無い)。
-
-使われなくなったクエリは 2 に留めるか消す。
+  個人ファイルは他のメンバーからも見える。見せたくないものは `workspace/` の外に置く。

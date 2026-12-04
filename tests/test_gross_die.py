@@ -164,25 +164,18 @@ def _gd_session(tmp_path, monkeypatch, gross_die_map):
 
 
 def test_gross_die_qc_fail_bin_bucket(tmp_path, monkeypatch):
-    """Unprobed dies appear in the bin distribution under gd_fail_bin, making
-    the bin total equal the gross die.
-
-    Runs the shipped sql/04_bin/bin_pareto.sql itself rather than re-deriving
-    its SQL inline — a prior version asserted on SQL copy-pasted into the test
-    body, which drifted from the real query and left its gd_fail_bin UNION
-    branch with no coverage anywhere. (This used to build the dbt mart of the
-    same name; dbt is gone, the query lives in sql/ now.)
-    """
+    """wafer_yield_final reports gd_fail_bin and the gross-die denominator."""
     storage = _storage(tmp_path)
     data = _cp_data("LOT1", "W1", 7)  # 7 probed (bin 1), GD 10 → 3 QC
     _save(storage, data)
 
     with _gd_session(tmp_path, monkeypatch, {"P": (10, 200)}) as s:
-        df = s.run("bin_pareto", lot="LOT1")
-    bins = dict(zip(df["soft_bin"], df["die_count"]))
-    assert bins[1] == 7
-    assert bins[200] == 3
-    assert sum(bins.values()) == 10
+        row = s.q(
+            "SELECT probed, total, unprobed, gd_fail_bin FROM wafer_yield_final "
+            "WHERE lot_id = ?",
+            ["LOT1"],
+        ).iloc[0]
+    assert tuple(row) == (7, 10, 3, 200)
 
 
 # ── config parsing (unchanged) ───────────────────────────────────────────────

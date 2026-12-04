@@ -771,7 +771,7 @@ def _chip_columns(chip_ids: list[dict]) -> dict[str, dict]:
     """part_id -> c0_*/c1_* CHIP ID columns plus chip_status / chip_warnings.
 
     Duplicates keep the first candidate's values and read 'ambiguous'; the
-    per-candidate detail is in scripts/diag_chipid.py, not in the store.
+    per-candidate detail is in scripts/inspect_chipid.py, not in the store.
     """
     by_part: dict[str, list[dict]] = {}
     for c in chip_ids:

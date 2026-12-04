@@ -45,6 +45,11 @@ def _cell(v, default: str = "", fmt=str) -> str:
     return fmt(v)
 
 
+def _sql_literal(value: str) -> str:
+    """Escape a path for a DuckDB COPY TO string literal."""
+    return value.replace("'", "''")
+
+
 @click.group()
 @click.version_option(version=__version__, prog_name="stdf")
 @click.option("--config", "-c", type=click.Path(path_type=Path), help="Config file path")
@@ -373,7 +378,7 @@ def programs(ctx, lot: str | None):
 @db.command()
 @click.argument("sql", required=False)
 @click.option("--output", "-o", type=click.Path(path_type=Path), help="Write result to CSV instead of printing")
-@click.option("--file", "-f", "sql_file", type=click.Path(exists=True, path_type=Path), help="Read SQL from file (single SELECT). 名前付きクエリは sql/ + AnalysisSession.run()")
+@click.option("--file", "-f", "sql_file", type=click.Path(exists=True, path_type=Path), help="Read SQL from file (single SELECT)")
 @click.pass_context
 def query(ctx, sql: str | None, output: Path | None, sql_file: Path | None):
     """Execute SQL (inline or from -f FILE) against the store."""
@@ -385,9 +390,8 @@ def query(ctx, sql: str | None, output: Path | None, sql_file: Path | None):
     try:
         with AnalysisSession(config.storage.data_dir, config=config) as s:
             if output is not None:
-                from .analysis.library import sql_literal
                 n = s.conn.execute(
-                    f"COPY ({sql.rstrip('; ')}) TO '{sql_literal(output.as_posix())}'"
+                    f"COPY ({sql.rstrip('; ')}) TO '{_sql_literal(output.as_posix())}'"
                     f" (HEADER, DELIMITER ',')"
                 ).fetchall()[0][0]
                 console.print(f"Exported {n:,} rows → {output}")

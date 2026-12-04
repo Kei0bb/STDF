@@ -97,5 +97,5 @@ def test_template_notebook_runs_end_to_end(synth_store, tmp_path, monkeypatch):
 
     assert defs["s"].conn is duckdb.default_connection()
     assert len(defs["lot_picker"].options) == len(set(defs["lot_picker"].options)) > 0
-    # 最後の2つの出力: SQL セル(lots の先頭10件)と s.queries() の一覧 — 空ではない
+    # 最後の出力: SQL セル(lots の先頭10件) — 空ではない
     assert len(outputs[-1]) > 0

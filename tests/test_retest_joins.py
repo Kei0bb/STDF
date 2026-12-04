@@ -59,7 +59,21 @@ def partial_retest_store(tmp_path):
 
 def test_die_test_export_not_duplicated_by_partial_retest(partial_retest_store):
     s = AnalysisSession(partial_retest_store)
-    df = s.run("05_export/die_test_export", lot="LOT")
+    df = s.q(
+        """
+        SELECT p.x_coord, p.y_coord, p.soft_bin, td.test_num, td.result
+        FROM parts_final p
+        JOIN test_data_final td
+          ON  p.product = td.product
+          AND p.test_category = td.test_category
+          AND p.sub_process IS NOT DISTINCT FROM td.sub_process
+          AND p.lot_id = td.lot_id
+          AND p.wafer_id = td.wafer_id
+          AND p.die_key = td.die_key
+        WHERE p.lot_id = ?
+        """,
+        ["LOT"],
+    )
     assert len(df) == 2
     assert set(zip(df.x_coord, df.y_coord)) == {(0, 0), (1, 0)}
     assert df.loc[df.x_coord == 0, "soft_bin"].tolist() == [3]
@@ -67,7 +81,22 @@ def test_die_test_export_not_duplicated_by_partial_retest(partial_retest_store):
 
 def test_bin_fail_tests_maps_fail_to_correct_die(partial_retest_store):
     s = AnalysisSession(partial_retest_store)
-    df = s.run("04_bin/bin_fail_tests", lot="LOT")
+    df = s.q(
+        """
+        SELECT p.hard_bin, p.soft_bin, td.test_num, COUNT(*) AS fail_count
+        FROM parts_final p
+        JOIN test_data_final td
+          ON  p.product = td.product
+          AND p.test_category = td.test_category
+          AND p.sub_process IS NOT DISTINCT FROM td.sub_process
+          AND p.lot_id = td.lot_id
+          AND p.wafer_id = td.wafer_id
+          AND p.die_key = td.die_key
+        WHERE p.lot_id = ? AND p.passed = FALSE AND td.passed = 'F'
+        GROUP BY p.hard_bin, p.soft_bin, td.test_num
+        """,
+        ["LOT"],
+    )
     assert len(df) == 1
     assert (df.iloc[0]["hard_bin"], df.iloc[0]["soft_bin"]) == (3, 3)
     assert df.iloc[0]["fail_count"] == 1

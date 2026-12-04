@@ -22,15 +22,11 @@ cp config.yaml.example config.yaml
 # 3. データ取り込み
 stdf ingest-all ./var/downloads -p YOUR_PRODUCT
 
-# 4. 解析（VS Code）— 名前付きクエリは sql/
-cp workspace/query.py.example workspace/query.py
-#    query.py を開いて  s.queries()  /  s.run("fail_ranking", lot="LOT001")
+# 4. 解析 — クエリは marimo ノートブック内で管理
+scripts\start_marimo.bat
 
-# 5. アドホックな SQL
+# 5. 軽い確認だけなら CLI
 stdf db query "SELECT * FROM lots ORDER BY start_time DESC LIMIT 10"
-
-# 6. マルチユーザー: ブラウザだけで SQL/Python ノートブック(共有 marimo サーバ → docs/marimo-server.md)
-scripts\start_marimo.bat   # 専用 venv (var\venv-notebook) を必要なら作って起動 → docs/marimo-server.md
 ```
 
 ---
@@ -55,7 +51,6 @@ var/downloads/
 DuckDB glob ビュー（クエリごとに fs スキャン、mounts.py）
      ↓
      ├── stdf db query / lots / programs  (CLI)
-     ├── workspace/query.py + 名前付きクエリ  (VS Code インタラクティブ)
      └── 共有 marimo サーバ (workspace/、ブラウザだけで SQL / Python)
 ```
 
@@ -67,11 +62,10 @@ DuckDB glob ビュー（クエリごとに fs スキャン、mounts.py）
 
 ```
 src/stdf_platform/   コアライブラリ
-sql/                 名前付きクエリ（1ファイル1クエリ）
 tests/               pytest
-docs/                スキーマ・サンプルクエリ・共有 marimo 運用
+docs/                スキーマ・共有 marimo 運用
 scripts/             Windows タスクスケジューラ用 .ps1/.bat、診断スクリプト
-workspace/           個人用スクラッチ兼 共有 marimo のノートブック置き場（README・.example・_template.py 以外は git 管理外）
+workspace/           共有 marimo のノートブック置き場（README・_template.py・_sample_*.py 以外は git 管理外）
 config.yaml.example  → config.yaml にコピーして使う
 
 var/                 ランタイム生成物（.gitignore で丸ごと除外）
@@ -113,35 +107,21 @@ var/                 ランタイム生成物（.gitignore で丸ごと除外）
 | `mounts.py`（旧 `views.py`） | `die_key_expr()` / `store_fingerprint()` / `setup_views(conn, data_dir, gross_die_map)` の単一ソース。ビューは glob なので、登録後に ingest したデータも再登録なしで見える |
 | `config.py` | `config.yaml` 読み込み（FTP / Storage / Server 設定、`${ENV_VAR}` 展開対応） |
 
-#### 名前付きクエリ層
+#### 解析層
 
-1ファイル1クエリ。`AnalysisSession.run()` から呼ぶ。ビルドも中間生成物も無く、生ビューを直接読む。
-置き場所はリポジトリ直下の `sql/` だけ（git 管理）。本番機で編集して commit / push する。
-
-| クエリ | 内容 |
+| モジュール | 役割 |
 |---|---|
-| `01_lots/` | ロット一覧 / ロット別歩留まりサマリ（product / test_category / sub_process で任意に絞れる） |
-| `02_wafer/` | ウェーハ別歩留まり |
-| `03_test/` | テスト項目一覧 / Fail ランキング / Cp・Cpk |
-| `04_bin/` | ビン分布 / ビン×Fail テスト |
-| `05_export/` | ダイ×テスト明細（CSV 書き出し前提） |
-
-条件（変数）はキーワード引数で複数同時に渡せる。クエリが必須とする変数の渡し忘れと、
-クエリが使わない名前（typo）は `TypeError` になり、0 行を黙って返さない。任意条件は
-`SET VARIABLE x = NULL;` と `opt_eq(col, getvariable('x'))` で書く。値はバインド変数として
-渡すので、SQL への文字列連結は不要。書き方と追加手順は `sql/README.md`。
-
-#### 個人解析層（`workspace/`）
-
-`README.md` と `query.py.example` のみ git 追跡。SQL の熟成ラダー（書き捨て →
-名前付きクエリ → 必要なら事前計算）は `workspace/README.md` を参照。
+| `analysis/session.py` | `AnalysisSession` — DuckDB ビュー登録、`q()` による生 SQL、`lots()` / `lot_summary()` などの基本ヘルパー。クエリの定義は marimo ノートブック側で管理する |
+| `workspace/_template.py` | marimo ノートブックの出発点。Fail ランキングとウェーハ歩留まりの SQL がノートブック内にある |
+| `workspace/_sample_*.py` | 実運用向けの marimo サンプル（コア冗長トレンド、FT bin 突き合わせ） |
 
 #### マルチユーザー層
 
 | モジュール | 役割 |
 |---|---|
 | `analysis/session.py` | `AnalysisSession.for_notebook()` — 共有 marimo カーネル用セッション（DuckDB の default 接続 = `mo.sql` と同じ、`notebook:` 設定の上限を適用） |
-| `scripts/start_marimo.bat` | 専用 venv（`var/venv-notebook`）で共有 marimo サーバを起動。運用は `docs/marimo-server.md` |
+| `scripts/start_marimo.bat` | 専用 venv（`var/venv-notebook`）で共有 marimo サーバを起動（デバッグ用）。運用は `docs/marimo-server.md` |
+| `scripts/register_marimo_task.bat` | Task Scheduler に `STDF Marimo` を登録し、ログオン時にバックグラウンド自動起動する |
 
 ---
 
@@ -204,58 +184,25 @@ stdf ingest-all ./var/downloads -p SCT101A --allow-truncated  # 途中で切れ�
 振り方・C0/C1 の取れ方を確認する）:
 
 ```bash
-uv run python scripts/diag_chipid.py <FTファイル.stdf.gz> --part 1
+uv run python scripts/inspect_chipid.py <FTファイル.stdf.gz> --part 1
 ```
 
-### SQL クエリ（VS Code）
+### 解析（marimo）
 
-`workspace/query.py` は個人のスクラッチ領域（`workspace/` は README.md と
-`query.py.example` 以外 gitignore 対象）です。初回、またはリポジトリ更新でテンプレートの
-定義が変わったときはコピーしてください:
-
-```bash
-cp workspace/query.py.example workspace/query.py
-```
-
-VS Code で `workspace/query.py` を開き、各セル (`# %%`) を Shift+Enter で実行（DuckDB）。
-定番の集計は `sql/` の名前付きクエリにあるので、まずそこから引く:
-
-```python
-s.queries()                                   # クエリ一覧（name / 説明 / 受け取る変数）
-s.run("fail_ranking", lot="LOT001")           # → DataFrame
-s.run("cpk", lot="LOT001", test_name="Vth%")  # 追加パラメータ
-s.run("lot_list", product="P1", test_category="CP")  # 条件は複数同時に渡せる
-print(s.show("cpk"))                          # SQL 本文を見る（改造の出発点）
-
-# CSV 書き出し（DuckDB COPY、メモリに載せない）。返り値は書き出した行数
-s.run("die_test_export", lot="LOT001", out="LOT001.csv")
-
-# 書き捨ての探索は生ビュー（*_final）を直接
-q("SELECT * FROM test_data_final WHERE lot_id = 'E6A773.00'")
-```
-
-同じロットへ繰り返しクエリするなら `use_lot("LOT001")` で `*_final` を
-メモリ上に materialize できる（`use_all()` で全ロットに復元）。
-
-> 同じ SQL を2回使ったら `sql/` の該当フォルダへ昇格させる（1行目を `-- 説明` に、
-> 条件は `getvariable('lot')`）。
-> 詳細は `sql/README.md` と `workspace/README.md` の熟成ラダーを参照。
-
-### 分析（`AnalysisSession`）
-
-`AnalysisSession` はリテスト重複排除済みビュー(`*_final`)を持つ DuckDB セッションで、歩留まり・Cpk の
-定義が名前付きクエリや CLI（`stdf db lots` / `stdf db query`）と完全に一致します。
+解析クエリは marimo ノートブック内で管理します。`workspace/_template.py` には
+Fail ランキング、ウェーハ歩留まり、ロット一覧の SQL が入っています。
+`workspace/_sample_core_redundancy.py` と `workspace/_sample_ft_bin_reconcile.py` は
+実運用向けのサンプルです。
 
 ```python
 from stdf_platform.analysis import AnalysisSession
 
-s = AnalysisSession()                              # config.yaml を自動読み込み
-s.queries()                                        # sql/ の名前付きクエリ一覧
-s.run("fail_ranking", lot="L001")                  # DataFrame
-s.run("lot_yield", product="SCT101A", out="y.csv") # out= で CSV に直接書く
+s = AnalysisSession.for_notebook()
+s.q("SELECT * FROM lots ORDER BY start_time DESC LIMIT 10")
+s.q("SELECT * FROM wafer_yield_final WHERE lot_id = ?", ["LOT001"])
 ```
 
-`workspace/query.py` は `# %%` セル形式（VS Code / Jupytext）で、Shift+Enter で逐次実行できます。
+値は SQL 文字列に連結せず、`?` とリストで渡してください。
 
 ### CLI クエリ
 
@@ -274,6 +221,17 @@ stdf db reflag [-p PROD] [-c FT]             # retest_flag / die_key を既存�
 共有マシンで `marimo edit` を1つ常駐させ、メンバーはブラウザでアクセスするだけで SQL / Python の
 ノートブックを書けます（メンバー側のインストール不要）。セットアップ・運用ルール・リスクは
 `docs/marimo-server.md`、ノートブックの置き場所と作法は `workspace/README.md` を参照。
+
+バックグラウンド常駐は次のとおり:
+
+```bat
+scripts\register_marimo_task.bat
+schtasks /Run /TN "STDF Marimo"
+```
+
+ログは `var\logs\marimo.log`、停止は `schtasks /End /TN "STDF Marimo"`、登録解除は
+`scripts\unregister_marimo_task.bat` です。Task Scheduler の実行時間上限は無効にしてあり、
+失敗時は 1 分おきに最大 3 回再試行します。
 
 ### FTP 差分同期
 
@@ -350,7 +308,7 @@ scripts\unregister_task.bat
 | `test_data` | テスト測定値（PTR/MPR/FTR 統合）。MPR は 1 レコードをピン数分の行に展開し `pin_num` / `pin_name` 列に PMR のピン情報を格納。PTR/FTR 行ではこれらは NULL。 |
 
 > 解析・歩留りは重複排除済みの `parts_final` / `test_data_final` / `wafer_yield_final`
-> ビューを使う（詳細は `docs/schema.md` / `docs/sample_queries.md`）。同じロットの CP1 / CP2
+> ビューを使う（詳細は `docs/schema.md`）。同じロットの CP1 / CP2
 > （FT1 / FT2）は別の測定なので混ぜない（dedup・歩留りとも sub_process ごと）。
 
 ### Parquet パーティション構造

@@ -235,26 +235,8 @@ def test_cp1_and_cp2_of_one_lot_are_separate_yield_rows(two_sub_processes):
         ("CP1", 0), ("CP2", 0)]
 
 
-def test_named_queries_keep_sub_processes_apart(two_sub_processes):
+def test_lot_summary_keeps_sub_processes_apart(two_sub_processes):
     with AnalysisSession(two_sub_processes) as s:
-        ly = s.run("lot_yield").sort_values("sub_process")
-        assert list(ly["sub_process"]) == ["CP1", "CP2"]
-        assert list(ly["total_parts"]) == [2, 2] and list(ly["good_parts"]) == [1, 2]
-
-        wy = s.run("wafer_yield", lot="LOT")
-        assert list(wy["sub_process"]) == ["CP1", "CP2"]
-        assert list(s.run("wafer_yield", lot="LOT", sub_process="CP2")["good"]) == [2]
-
-        fr = s.run("fail_ranking", lot="LOT")           # only CP1 has a failing test
-        assert list(fr["sub_process"]) == ["CP1"] and list(fr["fail_cnt"]) == [1]
-
-        bp = s.run("bin_pareto", lot="LOT").set_index(["sub_process", "hard_bin"])["pct"]
-        assert bp[("CP1", 1)] == 50.0 and bp[("CP1", 5)] == 50.0 and bp[("CP2", 1)] == 100.0
-
-        ex = s.run("die_test_export", lot="LOT")        # 4 dies x 1 test, no cross-join
-        assert len(ex) == 4
-        assert len(s.run("die_test_export", lot="LOT", sub_process="CP1")) == 2
-
         summary = s.lot_summary("LOT").sort_values("sub_process")
         assert list(summary["sub_process"]) == ["CP1", "CP2"]
         assert list(summary["total_parts"]) == [2, 2]

@@ -48,7 +48,7 @@ data/
 
 > **歩留りの算出元**: `runs.part_count` / `good_count` は WRR の報告値でリテスト時は部分
 > 母集団、FT には無い。歩留りは **`parts_final`（最新の測定）から算出**する
-> （`wafer_yield_final` / 名前付きクエリ `lot_yield` / `AnalysisSession.lot_summary()`）。
+> （`wafer_yield_final` / `AnalysisSession.lot_summary()`）。
 >
 > **sub_process を混ぜない**: 同じロットの CP1 / CP2（FT1 / FT2）は別の測定。dedup も
 > yield も `(product, test_category, sub_process, lot_id, wafer_id)` ごとに閉じており、
@@ -159,8 +159,7 @@ GROUP BY lot_id, product, test_category, sub_process
 >   **「最新 run（`start_time` が最も新しい run）の値」**に定義が固定される
 >   （旧: ingest した順序に依存する不定値）。lot 内で TP が変わったかどうかは
 >   `job_mixed` / `job_variant_count` で判定する。TP 混在の詳細（どの wafer が
->   どちらの版か）は `runs` を直接引く（[docs/sample_queries.md](./sample_queries.md)
->   の TP 混在検出クエリ参照）。
+>   どちらの版か）は `runs` を直接引く。
 > - `lot_id` join の fan-out は起きない（1 lot = 1 行の契約は維持）。
 
 ---
@@ -205,7 +204,7 @@ GROUP BY lot_id, product, test_category, sub_process
 > （`CHIPID_NRD0_C0` / `…_C1`、同じ part・同じ site、次の CHIP ID・PRR・64 GDR まで）で
 > 判別する（出現順ではない。tester の site と die は別物）。見つからない候補は
 > `chip_status` / `chip_warnings` に出る。`ambiguous` のときは最初の候補の値が入る。
-> 候補ごとの詳細は `scripts/diag_chipid.py`。
+> 候補ごとの詳細は `scripts/inspect_chipid.py`。
 > ビット配置: `EFUSE[0:4]`=fab, `[4:13]`=Y(9bit), `[13:22]`=X(9bit),
 > `[22:27]`=wafer(5bit, 値-3), `[27:62]`=lot(CHAR1×1 + CHAR2×5), `[62:64]`=予備。
 

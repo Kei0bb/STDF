@@ -1,6 +1,6 @@
 """Single source of truth for DuckDB view definitions over the Parquet store.
 
-Imported by analysis/session.py (AnalysisSession) and workspace/query.py so
+Imported by analysis/session.py (AnalysisSession) and marimo notebooks so
 the dedup key and the base/final view SQL exist in exactly one place. Paths use
 .as_posix() so the generated SQL is valid on Windows as well as POSIX hosts.
 

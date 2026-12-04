@@ -1,5 +1,8 @@
 uv.lock merge=binary -diff
 scripts/start_marimo.bat text eol=crlf
+scripts/start_marimo_service.bat text eol=crlf
+scripts/start_marimo_hidden.vbs text eol=crlf
+scripts/register_marimo_task.bat text eol=crlf
+scripts/unregister_marimo_task.bat text eol=crlf
 scripts/marimo_sync.bat text eol=crlf
-scripts/diag_marimo_save.bat text eol=crlf
 scripts/marimo_fix_state_dir.bat text eol=crlf

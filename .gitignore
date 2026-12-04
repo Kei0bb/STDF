@@ -36,7 +36,6 @@ docs/superpowers/
 
 workspace/*
 !workspace/README.md
-!workspace/query.py.example
 !workspace/_template.py
 !workspace/_sample_core_redundancy.py
 !workspace/_sample_ft_bin_reconcile.py

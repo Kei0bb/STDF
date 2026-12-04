@@ -87,12 +87,3 @@ def test_removed_tables_and_views_are_not_registered(tmp_path):
     registered = setup_views(duckdb.connect(":memory:"), tmp_path)
     assert {"parts", "parts_final"} <= set(registered)
     assert not {"wafers", "chipid", "chipid_final", "chipid_package"} & set(registered)
-
-
-def test_workspace_example_mirrors_mounts():
-    """query.py.example's materialize specs must not reference removed pieces."""
-    ws = Path(__file__).resolve().parents[1] / "workspace"
-    text = (ws / "query.py.example").read_text(encoding="utf-8")
-    for gone in ("_DEDUP_UNIT", "_FT_IDENTITY", "chipid", "FROM wafers", "ROW_NUMBER"):
-        assert gone not in text, gone
-    assert text.count("WHERE retest_flag = 0") == 2   # parts_final + test_data_final
